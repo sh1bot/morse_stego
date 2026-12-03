@@ -52,6 +52,7 @@ import os
 import random
 import re
 import sys
+import time
 from functools import lru_cache
 
 from morse_codec import (ENDERS, cover_to_morse, message_words, morse_to_text,
@@ -1408,11 +1409,17 @@ def _run_sim(state, morse, cfg):
         excluded=state.excluded if ids == state.ids else ()))
 
 
+def _ellipsize(text, limit):
+    """`text` capped at `limit` chars, with an ellipsis when cut."""
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     temperature=1.0, max_sims=200, sim_tokens=256,
                     mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
                     rent=0.5, lookahead=3, stall_tokens=32, extractor=None,
-                    mode="terminal", letters="jqz"):
+                    mode="terminal", letters="jqz",
+                    progress_every=25, progress=True):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -1429,6 +1436,14 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     letter-run scorer over the marker letters `letters`). The frontier
     mechanics -- salvage, failure memory, rent, stall -- are shared; only
     the scorer and the escape estimator change shape.
+
+    Live progress (unless progress=False): a "[frontier]" line whenever a
+    deposit beats the best offset so far, showing that state's cover text
+    to date, and -- every `progress_every` sims (0 disables these, not
+    the new-best lines) -- a heartbeat with sims run, elapsed time, max
+    offset, frontier size and the best cover so far. A real-model run can
+    take minutes; these lines are the difference between watching it
+    work and wondering if it hung.
 
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
@@ -1447,21 +1462,50 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     cfg.extractor = extractor if extractor is not None else _MorseExtractor()
     start = tok(prompt, return_tensors=None)["input_ids"]
     frontier = _Frontier(morse, cfg)
-    # Section 8 diagnostics track the best state EVER deposited, ranked
-    # by (offset, then escape) -- including offset-0 states such as the
-    # initial one. (An earlier version tracked only states beating
-    # offset 0, so a run that never earned a symbol reported a default
-    # "escape mass there 0.0000" that was measured nowhere.)
+    started = time.monotonic()
+    # The section 8 diagnostics and the live progress lines share one
+    # best-ever tracking: the best state EVER deposited -- including
+    # offset-0 states such as the initial one -- ranked by offset, ties
+    # broken by the section 3.4 state score. (The diagnostics used to
+    # rank by (offset, escape) instead; the line still reports the best
+    # state's measured escape mass, as before. And a version before
+    # that tracked only states beating offset 0, so a run that never
+    # earned a symbol reported a default "escape mass there 0.0000"
+    # that was measured nowhere.)
     best = None
-
-    def track(state):
-        nonlocal best
-        if state is not None and (best is None or (state.offset, state.escape)
-                                  >= (best.offset, best.escape)):
-            best = state
-
-    track(frontier.deposit(_FrontierState(list(start), len(start))))
+    best_offset = -1
     sims_run = 0
+
+    def cover_of(state):
+        """The state's cover string so far: its ids after the prompt,
+        pending fragment included (the state's text IS its ids)."""
+        return tok.decode(state.ids[state.base:]) if state is not None else ""
+
+    def track(state, announce=True):
+        nonlocal best, best_offset
+        if state is None:
+            return
+        if best is None or (state.offset, _state_score(state, cfg)) \
+                >= (best.offset, _state_score(best, cfg)):
+            best = state
+        if state.offset > best_offset:
+            best_offset = state.offset
+            if progress and announce:
+                print(f"[frontier] sim {sims_run}: new best, offset "
+                      f"{state.offset} of {len(morse)}: "
+                      f"\"{_ellipsize(cover_of(state), 300)}\"", flush=True)
+
+    def heartbeat():
+        if progress and progress_every > 0 \
+                and sims_run % progress_every == 0:
+            print(f"[frontier] sim {sims_run}: "
+                  f"{time.monotonic() - started:.1f}s elapsed, max offset "
+                  f"{best_offset} of {len(morse)}, frontier holds "
+                  f"{len(frontier)} states, best so far: "
+                  f"\"{_ellipsize(cover_of(best), 120)}\"", flush=True)
+
+    track(frontier.deposit(_FrontierState(list(start), len(start))),
+          announce=False)
     for _ in range(max_sims):
         state = frontier.pop_best()
         if state is None:
@@ -1474,8 +1518,10 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if result.kind == "noop":
             state.attempts += 1           # nowhere to go: charge rent, retry
             track(frontier.deposit(state))
+            heartbeat()
             continue
         track(frontier.deposit(result.state))
+        heartbeat()
     if best is not None:
         max_off = best.offset
         mass = f"{best.next_mass:.4f}"    # measured at the best state
@@ -1496,7 +1542,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
-         mode="terminal", letters="jqz"):
+         mode="terminal", letters="jqz", progress_every=25, progress=True):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -1536,7 +1582,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             temperature=temperature, max_sims=sims, sim_tokens=sim_tokens,
             mass_cutoff=mass_cutoff, frontier_max=frontier_max, alpha=alpha,
             beta=beta, rent=rent, lookahead=lookahead,
-            stall_tokens=stall_tokens, mode=mode, letters=letters)
+            stall_tokens=stall_tokens, mode=mode, letters=letters,
+            progress_every=progress_every, progress=progress)
     return norm, morse, text, cover, logp, ok
 
 
@@ -1566,6 +1613,8 @@ def main(argv=None):
     p.add_argument("--rent", type=float, default=0.5, help="frontier: score charged per failed attempt from a state")
     p.add_argument("--lookahead", type=int, default=3, help="frontier: symbols ahead the escape-mass estimator looks")
     p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
+    p.add_argument("--progress-every", type=int, default=25, help="frontier: print a heartbeat status line (sims, elapsed, max offset, best cover so far) every N sims; 0 disables heartbeats, new-best lines still print")
+    p.add_argument("--no-progress", action="store_true", help="frontier: disable all live progress lines (new-best and heartbeat)")
     p.add_argument("--mode", choices=("terminal", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
     p.add_argument("--letters", type=_validate_letters, default="jqz", help="letters mode: the 3 distinct marker letters for dot, dash, gap, in that order (default: jqz)")
     args = p.parse_args(argv)
@@ -1605,7 +1654,8 @@ def main(argv=None):
             frontier_max=args.frontier_max, alpha=args.alpha, beta=args.beta,
             rent=args.rent, lookahead=args.lookahead,
             stall_tokens=args.stall_tokens, mode=args.mode,
-            letters=args.letters)
+            letters=args.letters, progress_every=args.progress_every,
+            progress=not args.no_progress)
         rc = max(rc, report(text, cover, logp, morse, norm, ok,
                             mode=args.mode, letters=args.letters,
                             search=args.search))
