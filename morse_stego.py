@@ -706,20 +706,181 @@ def _token_candidates(ids, want):
     return list(zip(vals.tolist(), idx.tolist()))
 
 
+# --------------------------------------------------------------------------- #
+# Per-sim distribution sources. A sim needs, at each of its positions, the
+# next-token distribution -- repeatedly, at increasing widths (the
+# mass-adaptive widening loop in _choose_token). A source provides exactly
+# that: prime(ids) fixes the starting position, topk(want) reads the
+# CURRENT distribution (repeatable at any width, never another model pass),
+# advance(token_id) moves one position on. Two backends: a KV-cached one
+# over the real model, and a fallback over the plain _next_logprobs path.
+# --------------------------------------------------------------------------- #
+
+class _LogVec:
+    """A log-probability vector with a torch tensor's .topk() shape,
+    computed in pure python. Only used when torch is unavailable (fake
+    models in the stub harness); the real path keeps torch tensors."""
+
+    class _Row:
+        def __init__(self, xs):
+            self._xs = xs
+
+        def tolist(self):
+            return list(self._xs)
+
+    def __init__(self, vals):
+        self._vals = vals
+
+    def topk(self, want):
+        order = sorted(range(len(self._vals)),
+                       key=lambda i: -self._vals[i])[:want]
+        return (self._Row([self._vals[i] for i in order]),
+                self._Row(order))
+
+
+def _log_softmax_row(logits):
+    """log_softmax over one logits row: exactly _next_logprobs'
+    computation (float(), then log_softmax) when the row is a torch
+    tensor; a numerically equivalent pure-python version when it is not
+    (fake models, in environments where torch may not even import)."""
+    try:
+        import torch
+        import torch.nn.functional as F
+    except Exception:
+        torch = None
+    if torch is not None and isinstance(logits, torch.Tensor):
+        return F.log_softmax(logits.float(), dim=-1)
+    vals = logits.tolist() if hasattr(logits, "tolist") else list(logits)
+    peak = max(vals)
+    lse = peak + math.log(sum(math.exp(v - peak) for v in vals))
+    return _LogVec([v - lse for v in vals])
+
+
+def _model_input(ids, model):
+    """Batch-of-one model input for `ids`: a torch tensor on the model's
+    device when torch is available; the nested-list equivalent otherwise
+    (only fake models ever see that path -- a real model implies torch)."""
+    try:
+        import torch
+        return torch.tensor([ids], device=model.device)
+    except Exception:
+        return [list(ids)]
+
+
+def _topk_pairs(lp, want):
+    """The `want` best (logp, token_id) pairs of a log-prob vector."""
+    vals, idx = lp.topk(want)
+    return list(zip(vals.tolist(), idx.tolist()))
+
+
+class _FallbackSource:
+    """Distribution source over the plain _next_logprobs path: prime and
+    advance each recompute the full-prefix log-probs (one _next_logprobs
+    call per position), and topk reads the stored vector, so repeated
+    topk calls at increasing widths cost no extra model pass. This is
+    the backend whenever there is no usable cached model -- including
+    the whole stub harness, where get_model yields no model at all."""
+
+    def prime(self, ids):
+        self._ids = list(ids)
+        self._lp = _next_logprobs(self._ids)
+        return self
+
+    def topk(self, want):
+        return _topk_pairs(self._lp, want)
+
+    def advance(self, token_id):
+        self._ids.append(token_id)
+        self._lp = _next_logprobs(self._ids)
+
+
+def _cached_forward(model, ids, past):
+    """One KV-cached model pass: returns (past_key_values, log-prob
+    vector) for the position after `ids` -- the state's full context
+    when `past` is None (priming), a single new token against the stored
+    cache otherwise. The log-probs are computed exactly as
+    _next_logprobs computes them (log_softmax over the float logits)."""
+    import contextlib
+    try:
+        import torch
+        grad = torch.no_grad()
+    except Exception:
+        grad = contextlib.nullcontext()
+    kw = {"use_cache": True}
+    if past is not None:
+        kw["past_key_values"] = past
+    with grad:
+        out = model(_model_input(ids, model), **kw)
+    return out.past_key_values, _log_softmax_row(out.logits[0, -1])
+
+
+class _CachedSource:
+    """KV-cached distribution source: prime runs the model ONCE over the
+    state's full ids and keeps past_key_values; advance feeds the single
+    new token against that cache. A sim of n tokens therefore costs one
+    full-length pass plus n-1 single-token passes, instead of n
+    ever-longer full passes -- the O(n^2) recomputation _next_logprobs
+    imposes on every sim."""
+
+    def __init__(self, model):
+        self._model = model
+        self._past = None
+        self._lp = None
+
+    def prime(self, ids):
+        self._past, self._lp = _cached_forward(self._model, ids, None)
+        return self
+
+    def topk(self, want):
+        return _topk_pairs(self._lp, want)
+
+    def advance(self, token_id):
+        self._past, self._lp = _cached_forward(self._model, [token_id],
+                                               self._past)
+
+
+def _sim_source(ids):
+    """A primed distribution source for one sim starting at `ids`.
+
+    The KV-cached source is used when get_model() yields a real model;
+    if priming it fails for any reason (a model without past_key_values
+    support, no torch, an unexpected output shape) the sim falls back to
+    the plain _next_logprobs path, so the search never depends on the
+    cache working."""
+    _, model = get_model()
+    if model is not None:
+        try:
+            return _CachedSource(model).prime(ids)
+        except Exception:
+            pass
+    return _FallbackSource().prime(ids)
+
+
 def _escape_estimate_letters(ids, morse, offset, cfg):
-    """Escape estimate for letters mode (spec 5e): a ONE-TOKEN lookahead
-    approximation. From the state's current next-token distribution, sum
-    probability mass by each token's FIRST marker outcome: scanning the
-    token's surface, the first marker letter (case-insensitive) decides
-    whether the token would earn a given symbol, a wrong one, or nothing
-    (no marker at all). The contribution for a symbol is log of the mass
-    of tokens whose first marker is that symbol, floored at 1e-9 exactly
-    as the terminal estimator floors its masses. Every lookahead symbol
-    is priced off this same distribution (frozen context, as in the
-    terminal estimator). The approximation ignores later markers inside
-    multi-marker tokens and everything past one token -- the price of a
-    cheap estimate in a mode where a symbol is a single character and the
-    generator babbles freely between markers."""
+    """Escape estimate for letters mode (spec 5e): a ONE-TOKEN lookahead,
+    priced as a RACE. From the state's current next-token distribution,
+    sum probability mass by each token's FIRST marker outcome: scanning
+    the token's surface, the first marker letter (case-insensitive)
+    decides whether the token would earn a given symbol, a wrong one, or
+    nothing (no marker at all -- marker-free babble). Babble neither
+    helps nor harms; it only passes time. What decides whether this
+    state ever earns its next symbol is therefore the race between the
+    needed marker and a wrong one, and treating the per-token outcomes
+    as memoryless (the one-token masses frozen, as in the terminal
+    estimator) the needed marker wins that race with probability
+    p_needed / (p_needed + p_wrong) -- however small p_needed is per
+    token. That ratio, not the raw per-token mass, is the honest price
+    in a mode where markers are rare per token but accumulate over a
+    long run: the contribution for a symbol is the log of its win
+    probability, floored at 1e-9 exactly as the terminal estimator
+    floors its masses, and the stored next_mass IS the win probability,
+    so the section 8 diagnostics quote a meaningful number instead of
+    the per-token mass (~0.0000). If there is no marker mass at all the
+    race is undefined and the floor convention applies (win probability
+    0, contribution log 1e-9). Every lookahead symbol is priced off this
+    same distribution (frozen context); later markers inside
+    multi-marker tokens and everything past one token are ignored --
+    the price of a cheap estimate."""
     markers = {cfg.letters[0].lower(): ".", cfg.letters[1].lower(): "-",
                cfg.letters[2].lower(): " "}
     mass = {".": 0.0, "-": 0.0, " ": 0.0}
@@ -731,13 +892,24 @@ def _escape_estimate_letters(ids, morse, offset, cfg):
             if sym is not None:
                 mass[sym] += math.exp(v)
                 break                     # first marker outcome only
+    marker_total = mass["."] + mass["-"] + mass[" "]
+
+    def race(sym):
+        """Win probability of the marker for `sym` against wrong markers."""
+        p_needed = mass[sym]
+        p_wrong = marker_total - p_needed
+        if p_needed + p_wrong <= 0.0:
+            return 0.0                    # no marker mass: floored below
+        return p_needed / (p_needed + p_wrong)
+
     total = 0.0
     first_mass = None
     end = min(offset + cfg.lookahead, len(morse))
     for j in range(offset, end):
-        total += math.log(max(mass[morse[j]], 1e-9))
+        win = race(morse[j])
+        total += math.log(max(win, 1e-9))
         if first_mass is None:
-            first_mass = mass[morse[j]]
+            first_mass = win
     return total, (first_mass if first_mass is not None else 0.0)
 
 
@@ -955,18 +1127,21 @@ class _Frontier:
         return None
 
 
-def _choose_token(ids, kinds, excluded, cfg):
+def _choose_token(source, kinds, excluded, cfg):
     """One mass-adaptive token choice for a sim (spec 3.3).
 
-    Live candidates are the tokens of the wanted kinds (word-start /
-    continuation / ender, as the sim's position requires), in descending
-    probability, taken until their cumulative mass reaches --mass-cutoff --
-    so a step where the leader holds nearly all the mass has a live set of
-    one, and a flat step has dozens. Excluded tokens (failure memory, on a
-    sim's first step) and banned / below-floor tokens are not live. With a
-    seed the choice is sampled from the live set (temperature-scaled);
-    without one it is the leader. Returns (logp, token_id, kind, core) or
-    None if nothing is live.
+    Candidate pairs come from the sim's distribution source, so the
+    widening loop below re-reads the SAME distribution at greater widths
+    without ever re-running a model pass. Live candidates are the tokens
+    of the wanted kinds (word-start / continuation / ender, as the sim's
+    position requires), in descending probability, taken until their
+    cumulative mass reaches --mass-cutoff -- so a step where the leader
+    holds nearly all the mass has a live set of one, and a flat step has
+    dozens. Excluded tokens (failure memory, on a sim's first step) and
+    banned / below-floor tokens are not live. With a seed the choice is
+    sampled from the live set (temperature-scaled); without one it is
+    the leader. Returns (logp, token_id, kind, core) or None if nothing
+    is live.
 
     kinds=None is the string-scored sim's mode (spec 5d): ANY token is
     live -- multi-word tokens, bare punctuation, fragments -- because the
@@ -977,7 +1152,7 @@ def _choose_token(ids, kinds, excluded, cfg):
     while True:
         live = []
         mass = 0.0
-        pairs = _token_candidates(ids, want)
+        pairs = source.topk(want)
         for v, i in pairs:
             if v < cfg.floor or i in cfg.banned or i in excluded:
                 continue
@@ -1056,6 +1231,12 @@ def _run_sim(state, morse, cfg):
     first_pick = True
     used = 0
     applied = []                          # (token_id, logp) this sim added
+    # The sim's distribution source, primed on the state's full context.
+    # Advancing is lazy -- done at the top of the loop, only when another
+    # choice is actually needed -- so a sim that ends on a token never
+    # pays for a model pass past its own end.
+    source = _sim_source(ids)
+    pending_advance = None
 
     def covering(shortest):
         """Count of cover tokens in the prefix covering `shortest` chars:
@@ -1120,14 +1301,18 @@ def _run_sim(state, morse, cfg):
                               attempts=attempts)
 
     while used < cfg.sim_tokens:
-        choice = _choose_token(ids, None, state.excluded if first_pick else (),
-                               cfg)
+        if pending_advance is not None:
+            source.advance(pending_advance)
+            pending_advance = None
+        choice = _choose_token(source, None,
+                               state.excluded if first_pick else (), cfg)
         if choice is None:
             break                         # nothing live: sim ends as-is
         first_pick = False
         used += 1
         v, tid, _, surface = choice
         ids.append(tid)
+        pending_advance = tid
         logp += v
         ntok += 1
         text += surface
