@@ -6,23 +6,30 @@ Pipeline (all four stages on one command):
     text  --encode-->  morse  --constrained generate-->  LM cover text
           <--decode--  morse  <--reverse-------------
 
-The cover text is generated so that each whitespace *word's* last letter spells
-one morse symbol of your string (vowel-final = dot, consonant-final = dash,
-y/g/punctuation-final = gap), with a trailing sentence-ender. We then reverse the
+The cover text is generated so that each whitespace *word's* terminal letter
+-- its last alphabetic character, punctuation disregarded -- spells one morse
+symbol of your string (vowel = dot, consonant = dash, y/g = gap; a word with
+no letters at all is filler and spells nothing), with a trailing
+sentence-ender. We then reverse the
 words back to morse and decode, and assert the result equals your (normalized)
 input. Because a symbol rides on a whole word -- which may be a couple of LM
 tokens -- the reversal reads the plain string and never has to reproduce the
 model's tokenization.
 
-The generator is a word-level backtracking decoder over a real LM. For each morse
-symbol it builds one ranked list of candidate words -- whole single-token words
-AND multi-token fusions together, scored by cumulative logprob -- then walks them
-best-first, backing out a whole word when a position dead-ends. Ranking the two
-kinds together is the point: a natural fusion (a word plus a comma, to spell a
-gap) can outrank a single word, while a clumsy one ("for"+"no" -> "forno") loses
-to any decent whole word. --cap is the longest word (in tokens) the list may
-reach; cap=2 is a good default because commas and other short tails make better
-sentences, and the ranking keeps the junk out on its own.
+The default generator is a frontier search over a real LM (see the design spec
+in search-design-spec.md): nothing is committed until a free-running simulation
+("sim") completes the whole chain and verifies through the same codec that
+decodes covers. Sims follow the model's own distribution with mass-adaptive
+token choice; the external decoder scores their progress word by word; a sim
+that fails mid-chain leaves its verified prefix behind as a frontier state
+("salvage"), with failure memory and rent keeping the frontier honest. The
+older word-level backtracking decoder is kept as --search dfs for comparison:
+for each morse symbol it builds one ranked list of candidate words -- whole
+single-token words AND multi-token fusions together, scored by cumulative
+logprob -- then walks them best-first, backing out a whole word when a
+position dead-ends. --cap is the longest word (in tokens) the DFS candidate
+list may reach; cap=2 is a good default there because commas and other short
+tails make better sentences, and the ranking keeps the junk out on its own.
 
 Usage:
     python3 morse_stego.py "SOS"
@@ -83,12 +90,12 @@ def _classify(text):
 # Word completion gate -- a candidate is only a *word* if it is one.
 #
 # _classify() above accepts any non-space run as word content, and wordtomorse()
-# reads only the last character, so without this gate a token sequence is a
-# "complete word" the moment its last character matches the slot. That admits
-# amputated contractions (" I" + "'" -> "I'", a gap word: the apostrophe falls
-# through to the gap class), fill-in-the-blank runs (" as" + "_______"), bare
-# numbers and symbols (every non-letter ending is a gap), and BPE fragments
-# that are never standalone words (" th", " re", " st"). The gate runs only at
+# reads only the terminal letter, so without this gate a token sequence is a
+# "complete word" the moment its terminal letter matches the slot. That admits
+# amputated contractions (" I" + "'" -> "I'", whose terminal letter 'i' makes
+# it a dot word even though it is no word at all), fill-in-the-blank runs
+# (" as" + "_______"), and BPE fragments that are never standalone words
+# (" th", " re", " st"). The gate runs only at
 # acceptance: a matching-but-unfinished string stays on the heap and may still
 # grow into a real word (" I'" -> "I'd", "I'm"), so contractions remain usable
 # as interiors. Only the acceptance decision changes.
@@ -257,9 +264,11 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
     assembled form `matches` the position (its morse symbol, or a sentence-ender
     when `ender`) AND passes _is_complete_word(). Words of every length are
     gathered into ONE list and ranked by cumulative logprob, so a natural fusion
-    ("outside"+"," for a gap) can outrank a single word, while a poor one
+    ("outside"+"," -- the comma is decoration under the terminal-letter
+    definition; the fused form spells the same dot) can outrank a single word,
+    while a poor one
     ("for"+"no") cannot outrank a good single word. A string that matches the
-    symbol but is not a complete word (" I'" for a gap) is not accepted; it
+    symbol but is not a complete word (" I'", an amputated contraction) is not accepted; it
     stays on the heap to grow into a real word instead. We deepen (extend the
     best not-yet-matching openings) up to `max_passes` forward passes, so a
     common position costs a single pass but fusions still get a fair hearing."""
@@ -355,18 +364,700 @@ def word_search(prompt, morse, cap=1, top_k=200, floor=-18.0, budget=50_000,
 
 
 # --------------------------------------------------------------------------- #
+# Frontier search -- best-first over states, expansions are free-running sims.
+#
+# This replaces the DFS above as the default search (the DFS stays behind
+# --search dfs, for comparison). The structural differences, per the design
+# spec (search-design-spec.md):
+#
+# - Nothing is committed, and no prefix is privileged, until a sim completes
+#   the whole chain and verifies through the external decoder (cover_to_morse
+#   / wordtomorse from morse_codec -- the same code that checks finished
+#   covers), not through the generator's internal match predicate.
+# - Evaluation is three-valued (MATCH / MISMATCH / OPEN) and works on
+#   STRINGS, not words (spec 5d): words are not reflected in token
+#   boundaries -- a token may contain several words, a word may span
+#   several tokens, punctuation may be its own token -- so _string_score
+#   takes a whole string and reports how much of it decodes consistently
+#   with the chain, how much progress that prefix earns, and whether the
+#   remainder failed or is merely open. The sim localises failure to a
+#   token by re-scoring after each token it applies.
+# - The DFS prices an OPEN fragment by committing to a completion and
+#   recursing, which is where its rewinds come from; here OPEN is priced by
+#   simulation on copies of a state, so there is nothing to rewind.
+# - A sim that fails mid-chain deposits its verified prefix as a new frontier
+#   state ("salvage"): the alternatives a failure needs are usually different
+#   histories, not different next tokens. Salvage is re-scored on its own
+#   terms, carries failure memory (the first token of the continuation that
+#   failed from it is excluded on a retry), and pays rent per failed attempt
+#   so a strong-but-doomed prefix cannot monopolise the frontier.
+# - Token choice inside a sim is mass-adaptive (take tokens in descending
+#   probability until their cumulative mass reaches --mass-cutoff), not a
+#   fixed top-n: where the top-1 token holds nearly all the mass the live
+#   candidate set has exactly one member, and where the distribution is
+#   genuinely flat it has dozens.
+# - The search is codec-agnostic (spec 5b): it consumes a symbol chain and
+#   an extractor -- feed(word) -> symbol | None, where None means the word
+#   is filler (legitimate cover text carrying no symbol, earning no
+#   progress and never counted in the offset). Only the morse /
+#   terminal-letter instance is implemented, in _MorseExtractor below; the
+#   search's inner logic goes through that interface, never to wordtomorse
+#   directly.
+# --------------------------------------------------------------------------- #
+
+
+class _MorseExtractor:
+    """The morse instance of the extractor interface (spec 5b/5c).
+
+    feed(word) returns the symbol the word yields under the terminal-letter
+    definition -- the class of its last alphabetic character, punctuation
+    disregarded -- or None if the word contains no letters at all (filler).
+    This instance is memoryless; the interface is stateful in general (a
+    running-hash scheme, say, would carry state between feed() calls), so
+    feed() is only ever called in cover order, once per completed word.
+
+    The sim-facing surface built on this interface is _string_score (spec
+    5d): the sim never feeds words itself, it hands whole strings to the
+    scorer, which is where feed() is called."""
+
+    def feed(self, word):
+        return wordtomorse(word)
+
+
+_EXTRACTOR = _MorseExtractor()
+
+
+class _FrontierState:
+    """One frontier state (spec section 3.1).
+
+    ids holds the full token context (prompt + committed words + any pending
+    fragment); contexts are plain lists of ints -- there is deliberately no
+    KV cache, so copying a state is cheap. logp/ntok cover only the tokens
+    after the prompt (the prompt is given, not generated). escape/next_mass
+    are the viability estimate of section 3.4, computed once at deposit."""
+
+    __slots__ = ("ids", "base", "offset", "pending", "frag_logp", "frag_ntok",
+                 "logp", "ntok", "excluded", "attempts", "escape", "next_mass")
+
+    def __init__(self, ids, base, offset=0, pending="", frag_logp=0.0,
+                 frag_ntok=0, logp=0.0, ntok=0, excluded=(), attempts=0):
+        self.ids = list(ids)
+        self.base = base                  # len(prompt ids); cover starts here
+        self.offset = offset              # chain symbols earned (== words in)
+        self.pending = pending            # trailing incomplete word fragment
+        self.frag_logp = frag_logp        # logprob of the pending fragment
+        self.frag_ntok = frag_ntok        # tokens in the pending fragment
+        self.logp = logp                  # cumulative logprob after the prompt
+        self.ntok = ntok                  # tokens after the prompt
+        self.excluded = set(excluded)     # failure memory: first-token ids
+        self.attempts = attempts          # failed sims launched from here
+        self.escape = None                # section 3.4 estimate, set at deposit
+        self.next_mass = None             # M for the next symbol, at deposit
+
+    def key(self):
+        return tuple(self.ids)
+
+
+class _SimResult:
+    """Outcome of one sim: kind is 'complete', 'failed', 'stalled', 'open'
+    or 'noop'.
+
+    For 'failed'/'stalled'/'open', state is the raw salvage / advanced
+    state (escape not yet estimated; the frontier computes it at deposit).
+    For 'complete', ids and logp describe the finished cover."""
+
+    __slots__ = ("kind", "state", "ids", "logp")
+
+    def __init__(self, kind, state=None, ids=None, logp=0.0):
+        self.kind = kind
+        self.state = state
+        self.ids = ids
+        self.logp = logp
+
+
+def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
+                  sim_tokens=256, mass_cutoff=0.95, alpha=1.0, beta=1.0,
+                  rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32):
+    """Bundle the frontier search's parameters into one object.
+
+    tok/banned are filled in by frontier_search once the model is loaded;
+    rng (from --seed) is what makes sim sampling reproducible."""
+    class _Cfg:
+        pass
+    cfg = _Cfg()
+    cfg.rng = random.Random(seed) if seed is not None else None
+    cfg.temperature = temperature
+    cfg.cap = cap
+    cfg.top_k = top_k
+    cfg.floor = floor
+    cfg.sim_tokens = sim_tokens
+    cfg.stall_tokens = stall_tokens
+    cfg.mass_cutoff = mass_cutoff
+    cfg.alpha = alpha
+    cfg.beta = beta
+    cfg.rent = rent
+    cfg.lookahead = lookahead
+    cfg.frontier_max = frontier_max
+    cfg.tok = None
+    cfg.banned = set()
+    cfg.extractor = None                  # set by frontier_search (spec 5b)
+    return cfg
+
+
+@lru_cache(maxsize=None)
+def _possible_classes(frag):
+    """Carrier symbol classes a pending fragment can still complete to.
+
+    Approximation, deliberately checkable without model passes: a fragment
+    completes either as-is (if it already passes the gate), or into a
+    wordlist word it is a prefix of; under the terminal-letter definition
+    (spec 5c) a trailing comma changes nothing, so there is no extra
+    comma class to add. The set is {feed(w) : w a completion}, through the
+    extractor interface. A fragment with no completions at all (as_______)
+    gets the empty set. Filler is not a class here: a fragment with no
+    letters can always complete as filler instead, which the deposit
+    prune and the escape estimator treat separately."""
+    frag = frag.strip()
+    if not frag:
+        return frozenset((".", "-", " "))
+    classes = set()
+    if _is_complete_word(frag):
+        sym = _EXTRACTOR.feed(frag)
+        if sym is not None:
+            classes.add(sym)
+    if frag.endswith(","):
+        return frozenset(classes)         # a comma can only ever be trailing
+    lf = frag.lower()
+    for w in _load_words():
+        if w != lf and w.startswith(lf):
+            sym = _EXTRACTOR.feed(w)
+            if sym is not None:
+                classes.add(sym)
+    return frozenset(classes)
+
+
+def _judge_word(word, chain, pos, extractor):
+    """Judge one COMPLETED word against the chain at `pos` (spec 5d).
+
+    Returns "earn" (a carrier that passes the gate and yields chain[pos]),
+    "ok" (filler: the extractor maps it to None, so it is consistent and
+    earns nothing), or "fail" (a carrier that fails the gate, yields the
+    wrong symbol, or arrives after the chain is already complete -- an
+    extra, unaligned carrier)."""
+    sym = extractor.feed(word)
+    if sym is None:
+        return "ok"
+    if not _is_complete_word(word):
+        return "fail"
+    if pos >= len(chain) or sym != chain[pos]:
+        return "fail"
+    return "earn"
+
+
+def _string_score(text, chain, offset, extractor):
+    """Score a STRING against the chain (spec 5d): the evaluator's unit.
+
+    Returns (longest_len, progress, shortest_len):
+    - longest_len -- the longest prefix of `text` that decodes consistently
+      with the chain from `offset`. There is no separate "open" signal: a
+      trailing fragment that has produced no symbol yet has NOT failed, so
+      it is simply inside this prefix; longest_len < len(text) means
+      something after the prefix failed, longest_len == len(text) means
+      nothing has failed yet.
+    - progress -- how many chain symbols that prefix earns.
+    - shortest_len -- the shortest prefix earning the SAME progress: the
+      point at which the last symbol was actually earned (a carrier word's
+      completion point -- just past the whitespace that seals it, or just
+      past the first sentence-ender that terminates it). Everything
+      between shortest_len and longest_len -- the open fragment, any
+      filler after the last carrier -- earned nothing, so tokens lying
+      beyond shortest_len may be thrown away without losing progress.
+
+    Word completion is read off the string itself, never token boundaries:
+    a word (a maximal non-whitespace run) is complete once followed by
+    whitespace in the string; the trailing unterminated word is the
+    pending fragment and is not judged -- with one exception, mirroring
+    the codec: a trailing word ending in sentence-enders is judged on its
+    stripped form, because cover_to_morse strips trailing enders before
+    splitting (so " the." earns the dot for "the"). Filler -- no-letter
+    words, stray punctuation such as a comma arriving as its own word --
+    is consistent and earns no progress."""
+    pos = offset
+    shortest = 0
+    for match in re.finditer(r"\S+", text):
+        s, e = match.span()
+        word = match.group()
+        if e == len(text):
+            # Trailing unterminated word: the pending fragment, unjudged --
+            # unless sentence-enders terminate it (see docstring).
+            stripped = word
+            while stripped and stripped[-1] in ENDERS:
+                stripped = stripped[:-1]
+            if stripped and stripped != word:
+                verdict = _judge_word(stripped, chain, pos, extractor)
+                if verdict == "fail":
+                    return s, pos - offset, shortest
+                if verdict == "earn":
+                    pos += 1
+                    shortest = s + len(stripped) + 1
+                return len(text), pos - offset, shortest
+            return len(text), pos - offset, shortest
+        verdict = _judge_word(word, chain, pos, extractor)
+        if verdict == "fail":
+            return s, pos - offset, shortest
+        if verdict == "earn":
+            pos += 1
+            shortest = e + 1              # just past the sealing whitespace
+    return len(text), pos - offset, shortest
+
+
+def _trailing_fragment(text):
+    """The pending fragment of a consistent text: its trailing unterminated
+    word, or "" if the text ends with whitespace or with a word the scorer
+    has already judged (a sentence-ender-terminated word)."""
+    if not text or text[-1].isspace():
+        return ""
+    frag = re.search(r"\S+$", text).group()
+    stripped = frag
+    while stripped and stripped[-1] in ENDERS:
+        stripped = stripped[:-1]
+    if stripped and stripped != frag:
+        return ""                         # ender-terminated: already judged
+    return frag
+
+
+def _token_candidates(ids, want):
+    """The `want` best next tokens as (logp, token_id) pairs, best first."""
+    vals, idx = _next_logprobs(ids).topk(want)
+    return list(zip(vals.tolist(), idx.tolist()))
+
+
+def _escape_estimate(ids, morse, offset, pending, cfg):
+    """Viability of what remains (spec 3.4): (sum of log M, first M).
+
+    M(symbol | context) is the total probability mass the model assigns to
+    complete words of the required class. For a symbol at a word boundary it
+    is estimated from one word_candidates() pass -- the sum of the found
+    words' path probabilities -- reusing the DFS machinery in its narrowed
+    role. For a pending fragment, M is the mass of continuation tokens that
+    keep the fragment completable to the required class (one distribution
+    pass, no word assembly). Symbols past the first are estimated at the
+    *same* context: the estimator does not guess the words in between, so
+    it is a frozen-context approximation -- cheap, and honest about being
+    one (spec section 11 leaves the accurate version open)."""
+    total = 0.0
+    first_mass = None
+    pos = offset
+    if pending and any(c.isalpha() for c in pending):
+        # A lettered fragment must complete to the next symbol: M is the
+        # mass of continuations keeping that class reachable. (A no-letter
+        # pending fragment is filler in progress -- it constrains nothing,
+        # so it gets no term here and the boundary estimate below stands.)
+        sym = morse[pos]
+        mass = 0.0
+        for v, i in _token_candidates(ids, cfg.top_k):
+            if v < cfg.floor or i in cfg.banned:
+                continue
+            cls = _classify(_text(i))
+            if cls is None or cls[0] != "cont":
+                continue
+            if sym in _possible_classes(pending + cls[1]):
+                mass += math.exp(v)
+        total += math.log(max(mass, 1e-9))
+        first_mass = mass
+        pos += 1
+    end = min(offset + cfg.lookahead, len(morse) + 1)
+    for j in range(pos, end):
+        if j == len(morse):               # the postcondition: a sentence-ender
+            cands = word_candidates(ids, lambda w: w.strip() in ENDERS, True,
+                                    cfg.cap, cfg.top_k, cfg.floor, cfg.banned,
+                                    None, 1.0, 4 * cfg.cap)
+        else:
+            sym = morse[j]
+            cands = word_candidates(ids, lambda w: cfg.extractor.feed(w) == sym,
+                                    False, cfg.cap, cfg.top_k, cfg.floor,
+                                    cfg.banned, None, 1.0, 4 * cfg.cap)
+        mass = sum(math.exp(lp) for _, lp, _ in cands)
+        total += math.log(max(mass, 1e-9))
+        if first_mass is None:
+            first_mass = mass
+    return total, (first_mass if first_mass is not None else 0.0)
+
+
+def _state_score(state, cfg):
+    """Score of section 3.4: fluency + progress + viability - rent.
+
+    Fluency is per-token so states of different lengths compare fairly;
+    progress and escape are in log-probability-ish units, weighted by
+    --alpha / --beta so the balance is a parameter, not a constant."""
+    fluency = state.logp / state.ntok if state.ntok else 0.0
+    return (fluency + cfg.alpha * state.offset + cfg.beta * state.escape
+            - cfg.rent * state.attempts)
+
+
+class _Frontier:
+    """Score-ordered pool of states, with merging and the deposit prunes.
+
+    States are keyed by their full token context: two sims arriving at the
+    same context by different routes are the same state, so they merge --
+    keeping the better score's fields and the union of failure memory
+    (spec section 5). The heap is lazy: a merge pushes a fresh entry and
+    stale entries are recognised at pop time by their score no longer
+    matching the state's."""
+
+    def __init__(self, morse, cfg):
+        self.morse = morse
+        self.cfg = cfg
+        self.states = {}                  # key -> _FrontierState
+        self.heap = []                    # (-score, tiebreak, key)
+        self.tie = 0
+
+    def __len__(self):
+        return len(self.states)
+
+    def _push(self, state):
+        self.tie += 1
+        heapq.heappush(self.heap, (-_state_score(state, self.cfg),
+                                   self.tie, state.key()))
+
+    def deposit(self, state):
+        """Deposit a state; return the stored state, or None if pruned.
+
+        Prunes (spec 3.1): a state whose pending fragment carries letters
+        and cannot complete to the chain's next symbol has zero escape
+        routes and is dead on arrival; so is a state past the chain's end
+        still carrying a lettered fragment (that fragment would be an
+        extra, unaligned carrier). A fragment with no letters is filler
+        in progress -- it earns nothing but is always depositable."""
+        m = len(self.morse)
+        if state.offset > m:
+            return None
+        if state.pending and any(c.isalpha() for c in state.pending):
+            if state.offset == m:
+                return None
+            if self.morse[state.offset] not in _possible_classes(state.pending):
+                return None
+        if state.escape is None:
+            state.escape, state.next_mass = _escape_estimate(
+                state.ids, self.morse, state.offset, state.pending, self.cfg)
+        key = state.key()
+        old = self.states.get(key)
+        if old is not None:               # merge: better score, union memory
+            if _state_score(state, self.cfg) > _state_score(old, self.cfg):
+                old.logp, old.ntok = state.logp, state.ntok
+                old.attempts = state.attempts
+            old.excluded |= state.excluded
+            self._push(old)
+            return old
+        self.states[key] = state
+        self._push(state)
+        if (self.cfg.frontier_max is not None
+                and len(self.states) > self.cfg.frontier_max):
+            self._trim()
+        return state
+
+    def _trim(self):
+        """Drop the lowest-scoring states down to --frontier-max."""
+        keep = sorted(self.states.values(),
+                      key=lambda s: _state_score(s, self.cfg),
+                      reverse=True)[:self.cfg.frontier_max]
+        self.states = {s.key(): s for s in keep}
+        self.heap = []
+        for s in keep:
+            self._push(s)
+
+    def pop_best(self):
+        """Remove and return the highest-scoring state, or None."""
+        while self.heap:
+            negscore, _, key = heapq.heappop(self.heap)
+            state = self.states.get(key)
+            if state is None:
+                continue                  # already popped via a fresher entry
+            if -negscore != _state_score(state, self.cfg):
+                continue                  # stale entry, superseded by a merge
+            del self.states[key]
+            return state
+        return None
+
+
+def _choose_token(ids, kinds, excluded, cfg):
+    """One mass-adaptive token choice for a sim (spec 3.3).
+
+    Live candidates are the tokens of the wanted kinds (word-start /
+    continuation / ender, as the sim's position requires), in descending
+    probability, taken until their cumulative mass reaches --mass-cutoff --
+    so a step where the leader holds nearly all the mass has a live set of
+    one, and a flat step has dozens. Excluded tokens (failure memory, on a
+    sim's first step) and banned / below-floor tokens are not live. With a
+    seed the choice is sampled from the live set (temperature-scaled);
+    without one it is the leader. Returns (logp, token_id, kind, core) or
+    None if nothing is live.
+
+    kinds=None is the string-scored sim's mode (spec 5d): ANY token is
+    live -- multi-word tokens, bare punctuation, fragments -- because the
+    scorer, not the token classifier, decides what a token's text means.
+    The fourth element returned is then the token's full surface, not a
+    _classify core."""
+    want = cfg.top_k
+    while True:
+        live = []
+        mass = 0.0
+        pairs = _token_candidates(ids, want)
+        for v, i in pairs:
+            if v < cfg.floor or i in cfg.banned or i in excluded:
+                continue
+            if kinds is None:
+                surface = _text(i)
+                if not surface or "�" in surface:
+                    continue
+                live.append((v, i, None, surface))
+            else:
+                cls = _classify(_text(i))
+                if cls is None or cls[0] not in kinds:
+                    continue
+                live.append((v, i, cls[0], cls[1]))
+            mass += math.exp(v)
+            if mass >= cfg.mass_cutoff:
+                break
+        if mass >= cfg.mass_cutoff or len(pairs) < want or want >= 6400:
+            break
+        want *= 4                         # flat distribution: look wider
+    if not live:
+        return None
+    if cfg.rng is None:
+        return live[0]
+    weights = [math.exp(v / cfg.temperature) for v, _, _, _ in live]
+    pick = cfg.rng.random() * sum(weights)
+    for choice, w in zip(live, weights):
+        pick -= w
+        if pick <= 0:
+            return choice
+    return live[-1]
+
+
+def _run_sim(state, morse, cfg):
+    """Free-run one sim from `state` (spec 3.3, scored per spec 5d).
+
+    The model follows its own distribution, one token at a time, with no
+    restriction on token shape: a token may contain several words, part of
+    a word, or bare punctuation. After each token the sim re-scores its
+    whole accumulated cover STRING with _string_score -- words are read
+    off the string, never off token boundaries -- and:
+
+    - if the longest consistent prefix no longer covers the whole string,
+      this token is the FIRST FAILING TOKEN. Salvage is deposited at the
+      score's SHORTEST prefix -- the point where the last symbol was
+      earned; the no-progress tail beyond it is dropped, not carried --
+      truncated at token granularity: tokens up to and including the one
+      containing the shortest_len boundary, kept whole (ids are atomic).
+      One safeguard: if that boundary token itself contains a completed
+      failing word past the boundary, keeping it would deposit a state
+      whose own text already fails, so it is dropped too -- the same
+      accepted token-granularity loss, one token further;
+    - if the string has earned the whole chain and ends in a
+      sentence-ender with no lettered fragment outstanding, the sim is
+      COMPLETE, subject to verification through cover_to_morse;
+    - if the consumed tokens outgrow the shortest prefix by more than
+      --stall-tokens (counted in tokens past the token containing the
+      shortest_len boundary), the sim has STALLED: a string can be wholly
+      consistent with zero progress (a loop of "??????", all ignored), in
+      which case shortest_len never advances while the text grows. It
+      terminates, salvaging the shortest prefix with rent, and excluding
+      the token that began the stall sequence there;
+    - if the token budget runs out, the sim ends OPEN: its accumulated
+      string, scored, becomes a deposited state.
+    """
+    m = len(morse)
+    ids = list(state.ids)
+    logp, ntok = state.logp, state.ntok
+    text = cfg.tok.decode(ids[state.base:])
+    # Cumulative text length at each cover token (spans[i] covers
+    # ids[base + i]); token-granularity truncation needs the spans.
+    spans = []
+    acc = 0
+    for tid in ids[state.base:]:
+        acc += len(_text(tid))
+        spans.append(acc)
+    first_pick = True
+    used = 0
+    applied = []                          # (token_id, logp) this sim added
+
+    def covering(shortest):
+        """Count of cover tokens in the prefix covering `shortest` chars:
+        tokens up to and including the one containing that boundary."""
+        if shortest <= 0:
+            return 0
+        for i, cum in enumerate(spans):
+            if cum >= shortest:
+                return i + 1
+        return len(spans)
+
+    def salvage(shortest, mode):
+        """Build the deposit state at the shortest prefix. Its offset and
+        pending fragment come from scoring its own string, so it is
+        re-scored on its own terms (spec 5). Its failure memory is the
+        first token BEYOND the kept prefix -- the first token of the
+        continuation that failed from this state, which is what a retry
+        must diverge from (spec 5); under shortest-prefix salvage that is
+        not necessarily the token whose addition triggered the failure.
+        mode "same" applies when the prefix is the popped state itself:
+        carry its failure memory (plus that token) and charge an attempt.
+        mode "fresh" is a new, longer prefix: no charge. mode "rented" is
+        the stall salvage: a new prefix that nevertheless consumed a
+        failed attempt, deposited with one attempt already against it."""
+        keep = covering(shortest)
+        while keep > 0:
+            s_text = cfg.tok.decode(ids[state.base:state.base + keep])
+            s_longest, s_prog, _ = _string_score(s_text, morse, 0,
+                                                 cfg.extractor)
+            if s_longest >= len(s_text):
+                break
+            keep -= 1                     # boundary token born failed: drop
+        bad_token = (ids[state.base + keep]
+                     if state.base + keep < len(ids) else ids[-1])
+        s_ids = ids[:state.base + keep]
+        s_text = cfg.tok.decode(s_ids[state.base:])
+        _, s_prog, _ = _string_score(s_text, morse, 0, cfg.extractor)
+        same = s_ids == state.ids
+        if same:
+            excluded = state.excluded | {bad_token}
+            attempts = state.attempts + 1
+        elif mode == "rented":
+            excluded, attempts = {bad_token}, 1
+        else:
+            excluded, attempts = {bad_token}, 0
+        # The prefix's own logp: the origin state's aggregate, plus the
+        # itemised contributions of the tokens this sim applied within
+        # the kept prefix. If the boundary falls inside the origin state's
+        # own no-progress tail (keep < pre_count), its aggregate cannot be
+        # itemised, so it is prorated by token count -- an approximation,
+        # confined to that rare case.
+        pre_count = len(state.ids) - state.base
+        if keep >= pre_count:
+            s_logp = state.logp + sum(v for _, v in applied[:keep - pre_count])
+        elif pre_count:
+            s_logp = state.logp * keep / pre_count
+        else:
+            s_logp = 0.0
+        return _FrontierState(s_ids, state.base, offset=s_prog,
+                              pending=_trailing_fragment(s_text),
+                              logp=s_logp, ntok=keep, excluded=excluded,
+                              attempts=attempts)
+
+    while used < cfg.sim_tokens:
+        choice = _choose_token(ids, None, state.excluded if first_pick else (),
+                               cfg)
+        if choice is None:
+            break                         # nothing live: sim ends as-is
+        first_pick = False
+        used += 1
+        v, tid, _, surface = choice
+        ids.append(tid)
+        logp += v
+        ntok += 1
+        text += surface
+        spans.append(len(text))
+        applied.append((tid, v))
+        longest, progress, shortest = _string_score(text, morse, 0,
+                                                    cfg.extractor)
+        if longest < len(text):
+            return _SimResult("failed", state=salvage(shortest, "same"))
+        if progress == m:
+            # Chain earned: complete once the text actually ends -- a
+            # sentence-ender, and no lettered fragment outstanding that
+            # could still seal as an extra carrier.
+            frag = _trailing_fragment(text)
+            if (not any(c.isalpha() for c in frag)
+                    and text.rstrip() and text.rstrip()[-1] in ENDERS):
+                if cover_to_morse(text) == morse:   # external verification
+                    return _SimResult("complete", ids=ids, logp=logp)
+                return _SimResult("failed", state=salvage(shortest, "same"))
+        keep = covering(shortest)
+        if len(spans) - keep > cfg.stall_tokens:
+            return _SimResult("stalled", state=salvage(shortest, "rented"))
+    if used == 0:
+        return _SimResult("noop")         # no live token at the first step
+    _, progress, _ = _string_score(text, morse, 0, cfg.extractor)
+    return _SimResult("open", state=_FrontierState(
+        ids, state.base, offset=progress, pending=_trailing_fragment(text),
+        logp=logp, ntok=ntok,
+        excluded=state.excluded if ids == state.ids else ()))
+
+
+def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
+                    temperature=1.0, max_sims=200, sim_tokens=256,
+                    mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
+                    rent=0.5, lookahead=3, stall_tokens=32, extractor=None):
+    """Frontier search (spec sections 3-5). Pop the best state, free-run a
+    sim from it, deposit whatever the sim leaves behind; the only committed
+    output is a sim that completes the chain and verifies. On exhaustion,
+    print the section 8 diagnostics and return not-ok.
+
+    `morse` is the target symbol chain, produced by the codec step (here,
+    morse_codec.text_to_morse in hide()); `extractor` is the spec 5b
+    extractor the sims are judged by -- the morse / terminal-letter
+    instance (_MorseExtractor) unless one is supplied. The search itself
+    knows nothing about terminal letters.
+
+    Returns (text, cover, total_logp, ok), like word_search."""
+    tok, _ = get_model()
+    cfg = _frontier_cfg(seed=seed, temperature=temperature, cap=cap,
+                        top_k=top_k, floor=floor, sim_tokens=sim_tokens,
+                        mass_cutoff=mass_cutoff, alpha=alpha, beta=beta,
+                        rent=rent, lookahead=lookahead,
+                        frontier_max=frontier_max, stall_tokens=stall_tokens)
+    cfg.tok = tok
+    cfg.banned = set(tok.all_special_ids or [])
+    cfg.extractor = extractor if extractor is not None else _MorseExtractor()
+    start = tok(prompt, return_tensors=None)["input_ids"]
+    frontier = _Frontier(morse, cfg)
+    frontier.deposit(_FrontierState(list(start), len(start)))
+    max_off, max_state = 0, None
+    sims_run = 0
+    for _ in range(max_sims):
+        state = frontier.pop_best()
+        if state is None:
+            break
+        sims_run += 1
+        result = _run_sim(state, morse, cfg)
+        if result.kind == "complete":
+            return (tok.decode(result.ids), tok.decode(result.ids[len(start):]),
+                    result.logp, True)
+        if result.kind == "noop":
+            state.attempts += 1           # nowhere to go: charge rent, retry
+            frontier.deposit(state)
+            continue
+        stored = frontier.deposit(result.state)
+        if stored is not None and stored.offset > max_off:
+            max_off, max_state = stored.offset, stored
+    mass = max_state.next_mass if max_state is not None else 0.0
+    sym = morse[max_off] if max_off < len(morse) else "(ender)"
+    print(f"[frontier] INFEASIBLE after {sims_run} sims: max offset {max_off} "
+          f"of {len(morse)} (symbol {sym!r}), escape mass there {mass:.4f}, "
+          f"frontier holds {len(frontier)} states")
+    return tok.decode(list(start)), "", 0.0, False
+
+
+# --------------------------------------------------------------------------- #
 # CLI.
 # --------------------------------------------------------------------------- #
 
 def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
-         budget=50_000, cap=2, seed=None, temperature=1.0):
+         budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
+         sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
+         alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
-    One morse symbol per whitespace word (its last letter). word_search fills one
-    position per symbol, each from a single ranked list of candidate words that
-    mixes whole words and multi-token fusions by cumulative logprob -- so a natural
-    fusion (a word plus a comma, say) competes fairly and a poor one loses to any
-    good single word. `cap` is the longest word (in tokens) the list may reach.
+    One morse symbol per whitespace word (its last letter). The default
+    search is the frontier search: free-running sims judged by the external
+    decoder, with salvage, failure memory and rent (see frontier_search).
+    --search dfs selects the older word_search instead: it fills one
+    position per symbol, each from a single ranked list of candidate words
+    that mixes whole words and multi-token fusions by cumulative logprob --
+    so a natural fusion (a word plus a comma, say) competes fairly and a
+    poor one loses to any good single word. `cap` is the longest word (in
+    tokens) the DFS candidate list may reach (the frontier search uses it
+    only in its escape-mass estimator).
 
     Returns (normalized_secret, morse, text, cover, logprob, ok), where `text` is
     the full sentence and `cover` is the generated continuation to reverse."""
@@ -374,9 +1065,17 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     morse = text_to_morse(norm)              # 3-space word sep -> only . - and spaces
     if not morse:
         return norm, morse, prompt, "", 0.0, False
-    text, cover, logp, ok = word_search(
-        prompt, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
-        seed=seed, temperature=temperature)
+    if search == "dfs":
+        text, cover, logp, ok = word_search(
+            prompt, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
+            seed=seed, temperature=temperature)
+    else:
+        text, cover, logp, ok = frontier_search(
+            prompt, morse, cap=cap, top_k=top_k, floor=floor, seed=seed,
+            temperature=temperature, max_sims=sims, sim_tokens=sim_tokens,
+            mass_cutoff=mass_cutoff, frontier_max=frontier_max, alpha=alpha,
+            beta=beta, rent=rent, lookahead=lookahead,
+            stall_tokens=stall_tokens)
     return norm, morse, text, cover, logp, ok
 
 
@@ -396,6 +1095,16 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=None, help="seed to vary the cover text (reproducible)")
     p.add_argument("--temperature", type=float, default=1.0, help="sampling temperature for --seed (lower = milder variety)")
     p.add_argument("--count", type=int, default=1, help="produce N covers (different seeds) to choose from")
+    p.add_argument("--search", choices=("frontier", "dfs"), default="frontier", help="search strategy (default: frontier; dfs is the old backtracking decoder, kept for comparison)")
+    p.add_argument("--sims", type=int, default=200, help="frontier: max sims before INFEASIBLE")
+    p.add_argument("--sim-tokens", type=int, default=256, help="frontier: token budget per sim")
+    p.add_argument("--mass-cutoff", type=float, default=0.95, help="frontier: cumulative-mass cutoff for token choice in sims")
+    p.add_argument("--frontier-max", type=int, default=None, help="frontier: cap on frontier states (default: none), dropping the lowest-scoring")
+    p.add_argument("--alpha", type=float, default=1.0, help="frontier: score weight per symbol of progress")
+    p.add_argument("--beta", type=float, default=1.0, help="frontier: score weight for escape mass")
+    p.add_argument("--rent", type=float, default=0.5, help="frontier: score charged per failed attempt from a state")
+    p.add_argument("--lookahead", type=int, default=3, help="frontier: symbols ahead the escape-mass estimator looks")
+    p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
     args = p.parse_args(argv)
     MODEL_NAME = args.model
     MODEL_DEVICE = args.device
@@ -426,7 +1135,11 @@ def main(argv=None):
         _, _, text, cover, logp, ok = hide(
             args.text, prompt=args.prompt, floor=args.floor, top_k=args.top_k,
             budget=args.budget, cap=args.cap, seed=sd,
-            temperature=args.temperature)
+            temperature=args.temperature, search=args.search, sims=args.sims,
+            sim_tokens=args.sim_tokens, mass_cutoff=args.mass_cutoff,
+            frontier_max=args.frontier_max, alpha=args.alpha, beta=args.beta,
+            rent=args.rent, lookahead=args.lookahead,
+            stall_tokens=args.stall_tokens)
         rc = max(rc, report(text, cover, logp, morse, norm, ok))
     return rc
 

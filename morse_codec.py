@@ -13,6 +13,11 @@ can never drift apart.
 The cover carries the message only in the words *after* the generation prompt --
 those seed words map to symbols too, so pass the prompt to strip it first.
 
+Symbol definition (changed 2026-12-03, see wordtomorse): a word's symbol is
+the class of its terminal letter -- its last alphabetic character, with all
+punctuation disregarded -- and a word with no letters at all is filler,
+carrying no symbol and skipped on decode.
+
 As a tool:
 
     python3 morse_codec.py "a place where they ... more."
@@ -41,22 +46,36 @@ MORSE_INV = {code: letter for letter, code in MORSE.items()}
 
 
 def wordtomorse(word):
-    """Map a whole word to its morse symbol: '.', '-', or ' '.
+    """Map a whole word to its morse symbol: '.', '-', ' ', or None.
 
-    Dot   = ends in a vowel.
-    Dash  = ends in a consonant EXCEPT 'y' and 'g'.
-    Space = ends in 'y' or 'g', or is empty / whitespace / punctuation.
+    The symbol is decided by the word's TERMINAL LETTER: its last alphabetic
+    character, disregarding any other punctuation ("foo," -> 'o'). Changed
+    2026-12-03: previously the raw last character decided, so a
+    punctuation-final word fell through to gap -- that is what made the
+    "word + comma" fusion a gap carrier. That trick is retired: punctuation
+    is decoration, it never carries a symbol itself, and a comma may be
+    attached to any carrier without changing its symbol ("outside," is a
+    dot word, terminal letter 'e').
 
-    'y' and 'g' both fall through to the gap so that spaces -- which are under
-    pressure from the three-space word separator -- have more ways to be spelled.
+    Dot   = terminal letter is a vowel.
+    Dash  = terminal letter is a consonant EXCEPT 'y' and 'g'.
+    Space = terminal letter is 'y' or 'g' -- both fall through to the gap so
+            that spaces, which are under pressure from the three-space word
+            separator, have more ways to be spelled.
+    None  = the word contains no letters at all: it yields no symbol and is
+            FILLER -- legitimate cover text that carries nothing, skipped
+            by cover_to_morse and never counted in the offset.
 
-    The whole word is passed in (not just its last letter) and this is the single
-    place both encode and decode decide a symbol, so a future rule can weigh more
-    of the word without the two sides drifting apart."""
-    word = word.strip()
-    if not word:
-        return " "
-    last = word[-1].lower()
+    The whole word is passed in (not just its terminal letter) and this is
+    the single place both encode and decode decide a symbol, so a future
+    rule can weigh more of the word without the two sides drifting apart."""
+    last = None
+    for c in reversed(word):
+        if c.isalpha():
+            last = c.lower()
+            break
+    if last is None:
+        return None
     if last in "aeiou":
         return "."
     if last in "bcdfhjklmnpqrstvwxz":         # note: no 'y' or 'g' (both gaps)
@@ -112,10 +131,14 @@ def message_words(cover):
 def cover_to_morse(cover):
     """Reverse cover text back to its morse string by reading whole words.
 
-    Each whitespace word maps to one morse symbol via wordtomorse. A word may be
-    any number of LM tokens -- reading words instead of tokens is what lets encode
-    and decode meet over the plain string, with no token boundaries to preserve."""
-    return "".join(wordtomorse(w) for w in message_words(cover))
+    Each whitespace word maps to one morse symbol via wordtomorse, except
+    words with no letters at all, which are filler (wordtomorse -> None)
+    and are skipped: they carry no symbol and do not shift the alignment of
+    the words around them. A word may be any number of LM tokens -- reading
+    words instead of tokens is what lets encode and decode meet over the
+    plain string, with no token boundaries to preserve."""
+    return "".join(sym for w in message_words(cover)
+                   if (sym := wordtomorse(w)) is not None)
 
 
 def strip_prompt(cover, prompt):
