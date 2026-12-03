@@ -190,10 +190,10 @@ def get_model():
     common = {"trust_remote_code": True} if TRUST_REMOTE_CODE else {}
     load = dict(common)
     if MODEL_DTYPE:
-        load["torch_dtype"] = getattr(torch, MODEL_DTYPE)
+        load["dtype"] = getattr(torch, MODEL_DTYPE)
     elif device != "cpu":                        # half precision only off the CPU
-        load["torch_dtype"] = (torch.bfloat16 if device == "cuda"
-                               and torch.cuda.is_bf16_supported() else torch.float16)
+        load["dtype"] = (torch.bfloat16 if device == "cuda"
+                         and torch.cuda.is_bf16_supported() else torch.float16)
 
     def _load(local_only):
         kw = {"local_files_only": True} if local_only else {}
@@ -477,7 +477,8 @@ class _SimResult:
 
 def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
                   sim_tokens=256, mass_cutoff=0.95, alpha=1.0, beta=1.0,
-                  rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32):
+                  rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32,
+                  mode="terminal", letters="jqz"):
     """Bundle the frontier search's parameters into one object.
 
     tok/banned are filled in by frontier_search once the model is loaded;
@@ -501,6 +502,8 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.tok = None
     cfg.banned = set()
     cfg.extractor = None                  # set by frontier_search (spec 5b)
+    cfg.mode = mode                       # "terminal" (5c/5d) or "letters" (5e)
+    cfg.letters = letters                 # marker letters, dot/dash/gap order
     return cfg
 
 
@@ -611,6 +614,77 @@ def _string_score(text, chain, offset, extractor):
     return len(text), pos - offset, shortest
 
 
+def _letter_score(text, chain, offset, letters):
+    """Score a STRING in letters mode (spec 5e): the same contract as
+    _string_score -- (longest_len, progress, shortest_len) -- but the
+    extractor is character-based, not word-based. Each chain symbol is one
+    distinct rare letter (`letters` maps dot/dash/gap, in that order),
+    occurring anywhere in the string, with no regard to word position:
+
+    - a character equal to the marker for the next needed symbol earns
+      progress and sets shortest_len just past it;
+    - any other non-marker character is filler: inside longest_len, no
+      progress;
+    - a marker for a DIFFERENT symbol -- or any marker once the chain is
+      already complete -- ends longest_len just before it (failure).
+
+    Matching is case-insensitive -- a sentence-initial 'J' counts -- a
+    deliberate choice: case is presentation, not content, in this mode,
+    just as it is in morse itself. No word gate, no word boundaries."""
+    markers = {letters[0].lower(): ".", letters[1].lower(): "-",
+               letters[2].lower(): " "}
+    pos = offset
+    shortest = 0
+    for i, ch in enumerate(text):
+        sym = markers.get(ch.lower())
+        if sym is None:
+            continue                      # filler: consistent, no progress
+        if pos < len(chain) and sym == chain[pos]:
+            pos += 1
+            shortest = i + 1
+        else:
+            return i, pos - offset, shortest
+    return len(text), pos - offset, shortest
+
+
+def _score_text(text, chain, offset, cfg):
+    """Dispatch to the active mode's string scorer (spec 5d terminal /
+    5e letters): both share the (longest, progress, shortest) contract, so
+    the sim machinery below is scorer-agnostic."""
+    if cfg.mode == "letters":
+        return _letter_score(text, chain, offset, cfg.letters)
+    return _string_score(text, chain, offset, cfg.extractor)
+
+
+def letters_chain(text, letters):
+    """Extract the symbol chain a letters-mode cover carries (spec 5e):
+    filter the text to marker letters (case-insensitive) and map each
+    back to its symbol (dot/dash/gap per `letters`, in that order). This
+    is the decoding scan of the spec -- everything that is not a marker
+    is filler and drops out."""
+    markers = {letters[0].lower(): ".", letters[1].lower(): "-",
+               letters[2].lower(): " "}
+    return "".join(sym for ch in text
+                   if (sym := markers.get(ch.lower())) is not None)
+
+
+def decode_cover_letters(cover, letters="jqz"):
+    """Letters-mode cover text -> hidden string, in one call (the
+    letters-mode counterpart of morse_codec.decode_cover)."""
+    return morse_to_text(letters_chain(cover, letters))
+
+
+def _validate_letters(letters):
+    """Validate --letters: exactly 3 distinct alphabetic characters, in
+    dot/dash/gap order. Distinctness is case-insensitive (matching is),
+    so 'JjQ' is as invalid as 'jjq'. Returns the string unchanged."""
+    if (len(letters) != 3 or not letters.isalpha()
+            or len({c.lower() for c in letters}) != 3):
+        raise ValueError("--letters must be exactly 3 distinct alphabetic "
+                         f"characters (dot, dash, gap), got {letters!r}")
+    return letters
+
+
 def _trailing_fragment(text):
     """The pending fragment of a consistent text: its trailing unterminated
     word, or "" if the text ends with whitespace or with a word the scorer
@@ -632,6 +706,41 @@ def _token_candidates(ids, want):
     return list(zip(vals.tolist(), idx.tolist()))
 
 
+def _escape_estimate_letters(ids, morse, offset, cfg):
+    """Escape estimate for letters mode (spec 5e): a ONE-TOKEN lookahead
+    approximation. From the state's current next-token distribution, sum
+    probability mass by each token's FIRST marker outcome: scanning the
+    token's surface, the first marker letter (case-insensitive) decides
+    whether the token would earn a given symbol, a wrong one, or nothing
+    (no marker at all). The contribution for a symbol is log of the mass
+    of tokens whose first marker is that symbol, floored at 1e-9 exactly
+    as the terminal estimator floors its masses. Every lookahead symbol
+    is priced off this same distribution (frozen context, as in the
+    terminal estimator). The approximation ignores later markers inside
+    multi-marker tokens and everything past one token -- the price of a
+    cheap estimate in a mode where a symbol is a single character and the
+    generator babbles freely between markers."""
+    markers = {cfg.letters[0].lower(): ".", cfg.letters[1].lower(): "-",
+               cfg.letters[2].lower(): " "}
+    mass = {".": 0.0, "-": 0.0, " ": 0.0}
+    for v, i in _token_candidates(ids, cfg.top_k):
+        if v < cfg.floor or i in cfg.banned:
+            continue
+        for ch in _text(i):
+            sym = markers.get(ch.lower())
+            if sym is not None:
+                mass[sym] += math.exp(v)
+                break                     # first marker outcome only
+    total = 0.0
+    first_mass = None
+    end = min(offset + cfg.lookahead, len(morse))
+    for j in range(offset, end):
+        total += math.log(max(mass[morse[j]], 1e-9))
+        if first_mass is None:
+            first_mass = mass[morse[j]]
+    return total, (first_mass if first_mass is not None else 0.0)
+
+
 def _escape_estimate(ids, morse, offset, pending, cfg):
     """Viability of what remains (spec 3.4): (sum of log M, first M).
 
@@ -645,6 +754,8 @@ def _escape_estimate(ids, morse, offset, pending, cfg):
     *same* context: the estimator does not guess the words in between, so
     it is a frozen-context approximation -- cheap, and honest about being
     one (spec section 11 leaves the accurate version open)."""
+    if cfg.mode == "letters":
+        return _escape_estimate_letters(ids, morse, offset, cfg)
     total = 0.0
     first_mass = None
     pos = offset
@@ -720,22 +831,86 @@ class _Frontier:
         heapq.heappush(self.heap, (-_state_score(state, self.cfg),
                                    self.tie, state.key()))
 
+    def _fails_prune(self, state):
+        """The deposit prune (spec 3.1): a state whose pending fragment
+        carries letters and cannot complete to the chain's next symbol
+        has zero escape routes; so is a state past the chain's end still
+        carrying a lettered fragment (that fragment would be an extra,
+        unaligned carrier), and a state whose offset is past the chain.
+        A fragment with no letters is filler in progress -- it earns
+        nothing and never trips the prune."""
+        m = len(self.morse)
+        if state.offset > m:
+            return True
+        if state.pending and any(c.isalpha() for c in state.pending):
+            if state.offset == m:
+                return True
+            if self.morse[state.offset] not in _possible_classes(state.pending):
+                return True
+        return False
+
+    def _truncate_to_shortest(self, state):
+        """The pruned state's retryable form: truncate it to its own
+        shortest prefix (spec 5d) and rebuild there. The pending fragment
+        that trips the prune is no-progress tail -- the earned prefix
+        before it is still a valid retry point, and dropping the whole
+        state for the fragment's sake can empty the frontier entirely
+        (observed on a real-model run: INFEASIBLE after 3 sims with the
+        frontier at 0 states, long before the sim budget). The state's
+        cover text is re-scored with the active mode's scorer; tokens are
+        kept up to the one containing the shortest_len boundary (kept
+        whole, ids are atomic -- the same token-granularity rule as
+        salvage, including dropping a boundary token whose kept form
+        would itself already fail). logp is prorated by token count (the
+        state's aggregate cannot be itemised per token here); attempts
+        and failure memory are preserved -- the truncated state is the
+        same history, minus its tail. Returns None when there is nothing
+        to truncate (the shortest prefix covers the whole state)."""
+        cfg = self.cfg
+        cover_ids = state.ids[state.base:]
+        text = cfg.tok.decode(cover_ids)
+        _, _, shortest = _score_text(text, self.morse, 0, cfg)
+        if shortest <= 0:
+            keep = 0
+        else:
+            keep = len(cover_ids)
+            acc = 0
+            for i, tid in enumerate(cover_ids):
+                acc += len(_text(tid))
+                if acc >= shortest:
+                    keep = i + 1
+                    break
+        while keep > 0:
+            t_text = cfg.tok.decode(cover_ids[:keep])
+            t_longest, _, _ = _score_text(t_text, self.morse, 0, cfg)
+            if t_longest >= len(t_text):
+                break
+            keep -= 1                     # boundary token born failed: drop
+        if keep >= len(cover_ids):
+            return None                   # nothing to truncate
+        t_ids = state.ids[:state.base + keep]
+        t_text = cfg.tok.decode(t_ids[state.base:])
+        _, t_prog, _ = _score_text(t_text, self.morse, 0, cfg)
+        n = len(cover_ids)
+        t_logp = state.logp * keep / n if n else 0.0
+        return _FrontierState(t_ids, state.base, offset=t_prog,
+                              pending=("" if cfg.mode == "letters" else
+                                       _trailing_fragment(t_text)),
+                              logp=t_logp, ntok=keep,
+                              excluded=state.excluded,
+                              attempts=state.attempts)
+
     def deposit(self, state):
         """Deposit a state; return the stored state, or None if pruned.
 
-        Prunes (spec 3.1): a state whose pending fragment carries letters
-        and cannot complete to the chain's next symbol has zero escape
-        routes and is dead on arrival; so is a state past the chain's end
-        still carrying a lettered fragment (that fragment would be an
-        extra, unaligned carrier). A fragment with no letters is filler
-        in progress -- it earns nothing but is always depositable."""
-        m = len(self.morse)
-        if state.offset > m:
-            return None
-        if state.pending and any(c.isalpha() for c in state.pending):
-            if state.offset == m:
-                return None
-            if self.morse[state.offset] not in _possible_classes(state.pending):
+        A state that trips the prune (see _fails_prune) is not dropped
+        outright: it is first retried in truncated form
+        (_truncate_to_shortest) -- the earned prefix without the
+        uncompletable fragment -- and only if the truncated form is the
+        state itself, or still trips the prune, is it dropped."""
+        if self._fails_prune(state):
+            state = self._truncate_to_shortest(state)
+            if state is None or self._fails_prune(state):
                 return None
         if state.escape is None:
             state.escape, state.next_mass = _escape_estimate(
@@ -908,8 +1083,7 @@ def _run_sim(state, morse, cfg):
         keep = covering(shortest)
         while keep > 0:
             s_text = cfg.tok.decode(ids[state.base:state.base + keep])
-            s_longest, s_prog, _ = _string_score(s_text, morse, 0,
-                                                 cfg.extractor)
+            s_longest, s_prog, _ = _score_text(s_text, morse, 0, cfg)
             if s_longest >= len(s_text):
                 break
             keep -= 1                     # boundary token born failed: drop
@@ -917,7 +1091,7 @@ def _run_sim(state, morse, cfg):
                      if state.base + keep < len(ids) else ids[-1])
         s_ids = ids[:state.base + keep]
         s_text = cfg.tok.decode(s_ids[state.base:])
-        _, s_prog, _ = _string_score(s_text, morse, 0, cfg.extractor)
+        _, s_prog, _ = _score_text(s_text, morse, 0, cfg)
         same = s_ids == state.ids
         if same:
             excluded = state.excluded | {bad_token}
@@ -940,7 +1114,8 @@ def _run_sim(state, morse, cfg):
         else:
             s_logp = 0.0
         return _FrontierState(s_ids, state.base, offset=s_prog,
-                              pending=_trailing_fragment(s_text),
+                              pending=("" if cfg.mode == "letters" else
+                                       _trailing_fragment(s_text)),
                               logp=s_logp, ntok=keep, excluded=excluded,
                               attempts=attempts)
 
@@ -958,9 +1133,32 @@ def _run_sim(state, morse, cfg):
         text += surface
         spans.append(len(text))
         applied.append((tid, v))
-        longest, progress, shortest = _string_score(text, morse, 0,
-                                                    cfg.extractor)
+        longest, progress, shortest = _score_text(text, morse, 0, cfg)
         if longest < len(text):
+            return _SimResult("failed", state=salvage(shortest, "same"))
+        if progress == m and cfg.mode == "letters":
+            # Letters mode completes the moment the last marker lands:
+            # there is no ender postcondition, and the cover ENDS at the
+            # completion point -- the completing sim's shortest prefix --
+            # because any later marker would be extra data. Truncation
+            # is at token granularity (ids are atomic): keep the tokens
+            # covering the shortest prefix; any characters past the
+            # completing marker inside the final token are filler by
+            # construction (a marker there would have failed the sim
+            # above), so the kept ids decode to exactly the chain.
+            keep = covering(shortest)
+            c_ids = ids[:state.base + keep]
+            pre_count = len(state.ids) - state.base
+            if keep >= pre_count:
+                c_logp = state.logp + sum(
+                    v for _, v in applied[:keep - pre_count])
+            elif pre_count:
+                c_logp = state.logp * keep / pre_count
+            else:
+                c_logp = 0.0
+            c_text = cfg.tok.decode(c_ids[state.base:])
+            if letters_chain(c_text, cfg.letters) == morse:
+                return _SimResult("complete", ids=c_ids, logp=c_logp)
             return _SimResult("failed", state=salvage(shortest, "same"))
         if progress == m:
             # Chain earned: complete once the text actually ends -- a
@@ -977,9 +1175,10 @@ def _run_sim(state, morse, cfg):
             return _SimResult("stalled", state=salvage(shortest, "rented"))
     if used == 0:
         return _SimResult("noop")         # no live token at the first step
-    _, progress, _ = _string_score(text, morse, 0, cfg.extractor)
+    _, progress, _ = _score_text(text, morse, 0, cfg)
     return _SimResult("open", state=_FrontierState(
-        ids, state.base, offset=progress, pending=_trailing_fragment(text),
+        ids, state.base, offset=progress,
+        pending=("" if cfg.mode == "letters" else _trailing_fragment(text)),
         logp=logp, ntok=ntok,
         excluded=state.excluded if ids == state.ids else ()))
 
@@ -987,7 +1186,8 @@ def _run_sim(state, morse, cfg):
 def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     temperature=1.0, max_sims=200, sim_tokens=256,
                     mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
-                    rent=0.5, lookahead=3, stall_tokens=32, extractor=None):
+                    rent=0.5, lookahead=3, stall_tokens=32, extractor=None,
+                    mode="terminal", letters="jqz"):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -999,20 +1199,43 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     instance (_MorseExtractor) unless one is supplied. The search itself
     knows nothing about terminal letters.
 
+    `mode` selects the extractor instance: "terminal" (spec 5c/5d, the
+    word-based string scorer) or "letters" (spec 5e, the character-based
+    letter-run scorer over the marker letters `letters`). The frontier
+    mechanics -- salvage, failure memory, rent, stall -- are shared; only
+    the scorer and the escape estimator change shape.
+
     Returns (text, cover, total_logp, ok), like word_search."""
+    if mode not in ("terminal", "letters"):
+        raise ValueError(f"unknown mode {mode!r}")
+    if mode == "letters":
+        letters = _validate_letters(letters)
     tok, _ = get_model()
     cfg = _frontier_cfg(seed=seed, temperature=temperature, cap=cap,
                         top_k=top_k, floor=floor, sim_tokens=sim_tokens,
                         mass_cutoff=mass_cutoff, alpha=alpha, beta=beta,
                         rent=rent, lookahead=lookahead,
-                        frontier_max=frontier_max, stall_tokens=stall_tokens)
+                        frontier_max=frontier_max, stall_tokens=stall_tokens,
+                        mode=mode, letters=letters)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
     cfg.extractor = extractor if extractor is not None else _MorseExtractor()
     start = tok(prompt, return_tensors=None)["input_ids"]
     frontier = _Frontier(morse, cfg)
-    frontier.deposit(_FrontierState(list(start), len(start)))
-    max_off, max_state = 0, None
+    # Section 8 diagnostics track the best state EVER deposited, ranked
+    # by (offset, then escape) -- including offset-0 states such as the
+    # initial one. (An earlier version tracked only states beating
+    # offset 0, so a run that never earned a symbol reported a default
+    # "escape mass there 0.0000" that was measured nowhere.)
+    best = None
+
+    def track(state):
+        nonlocal best
+        if state is not None and (best is None or (state.offset, state.escape)
+                                  >= (best.offset, best.escape)):
+            best = state
+
+    track(frontier.deposit(_FrontierState(list(start), len(start))))
     sims_run = 0
     for _ in range(max_sims):
         state = frontier.pop_best()
@@ -1025,15 +1248,17 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     result.logp, True)
         if result.kind == "noop":
             state.attempts += 1           # nowhere to go: charge rent, retry
-            frontier.deposit(state)
+            track(frontier.deposit(state))
             continue
-        stored = frontier.deposit(result.state)
-        if stored is not None and stored.offset > max_off:
-            max_off, max_state = stored.offset, stored
-    mass = max_state.next_mass if max_state is not None else 0.0
+        track(frontier.deposit(result.state))
+    if best is not None:
+        max_off = best.offset
+        mass = f"{best.next_mass:.4f}"    # measured at the best state
+    else:
+        max_off, mass = 0, "n/a"          # no state was ever deposited
     sym = morse[max_off] if max_off < len(morse) else "(ender)"
     print(f"[frontier] INFEASIBLE after {sims_run} sims: max offset {max_off} "
-          f"of {len(morse)} (symbol {sym!r}), escape mass there {mass:.4f}, "
+          f"of {len(morse)} (symbol {sym!r}), escape mass there {mass}, "
           f"frontier holds {len(frontier)} states")
     return tok.decode(list(start)), "", 0.0, False
 
@@ -1045,7 +1270,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
 def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
-         alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32):
+         alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
+         mode="terminal", letters="jqz"):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -1059,12 +1285,22 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     tokens) the DFS candidate list may reach (the frontier search uses it
     only in its escape-mass estimator).
 
+    `mode` is "terminal" (one symbol per word, read off its terminal
+    letter) or "letters" (spec 5e: one symbol per occurrence of a rare
+    marker letter anywhere in the text -- the high-relaxation instance;
+    the generator may babble freely as long as it visits the markers of
+    `letters`, in dot/dash/gap order, in chain order). Letters mode is
+    frontier-only: the DFS fills one word per symbol and has no letters
+    semantics.
+
     Returns (normalized_secret, morse, text, cover, logprob, ok), where `text` is
     the full sentence and `cover` is the generated continuation to reverse."""
     norm = normalize(secret)
     morse = text_to_morse(norm)              # 3-space word sep -> only . - and spaces
     if not morse:
         return norm, morse, prompt, "", 0.0, False
+    if mode == "letters" and search == "dfs":
+        raise ValueError("letters mode requires --search frontier")
     if search == "dfs":
         text, cover, logp, ok = word_search(
             prompt, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
@@ -1075,7 +1311,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             temperature=temperature, max_sims=sims, sim_tokens=sim_tokens,
             mass_cutoff=mass_cutoff, frontier_max=frontier_max, alpha=alpha,
             beta=beta, rent=rent, lookahead=lookahead,
-            stall_tokens=stall_tokens)
+            stall_tokens=stall_tokens, mode=mode, letters=letters)
     return norm, morse, text, cover, logp, ok
 
 
@@ -1105,7 +1341,11 @@ def main(argv=None):
     p.add_argument("--rent", type=float, default=0.5, help="frontier: score charged per failed attempt from a state")
     p.add_argument("--lookahead", type=int, default=3, help="frontier: symbols ahead the escape-mass estimator looks")
     p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
+    p.add_argument("--mode", choices=("terminal", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
+    p.add_argument("--letters", type=_validate_letters, default="jqz", help="letters mode: the 3 distinct marker letters for dot, dash, gap, in that order (default: jqz)")
     args = p.parse_args(argv)
+    if args.mode == "letters" and args.search == "dfs":
+        p.error("letters mode requires --search frontier")
     MODEL_NAME = args.model
     MODEL_DEVICE = args.device
     MODEL_DTYPE = args.dtype
@@ -1139,24 +1379,39 @@ def main(argv=None):
             sim_tokens=args.sim_tokens, mass_cutoff=args.mass_cutoff,
             frontier_max=args.frontier_max, alpha=args.alpha, beta=args.beta,
             rent=args.rent, lookahead=args.lookahead,
-            stall_tokens=args.stall_tokens)
-        rc = max(rc, report(text, cover, logp, morse, norm, ok))
+            stall_tokens=args.stall_tokens, mode=args.mode,
+            letters=args.letters)
+        rc = max(rc, report(text, cover, logp, morse, norm, ok,
+                            mode=args.mode, letters=args.letters,
+                            search=args.search))
     return rc
 
 
-def report(text, cover, logp, morse, norm, ok):
+def report(text, cover, logp, morse, norm, ok, mode="terminal",
+           letters="jqz", search="frontier"):
     """Print one cover and its round trip; return 0 (pass), 1 (infeasible),
-    or 2 (round-trip mismatch)."""
+    or 2 (round-trip mismatch). Verification uses the active mode's
+    decoder: cover_to_morse (terminal letters of words) in terminal mode,
+    the marker-letter scan in letters mode."""
     if not ok:
         print("\nINFEASIBLE: could not spell that message with this model/prompt.")
-        print("Try a lower --floor, a higher --top-k, or a higher --cap.")
+        if search == "frontier":
+            # Frontier-relevant knobs: --floor/--top-k/--cap are the DFS's
+            # (they reach the frontier only via its escape estimator).
+            print("Try a higher --sims, a --seed (for sampled, non-greedy "
+                  "sims), or a different --prompt.")
+        else:
+            print("Try a lower --floor, a higher --top-k, or a higher --cap.")
         return 1
 
     print(f"\ncover text  : {text!r}")
     words = message_words(cover)
     print(f"logprob     : {logp:.2f}   ({len(words)} words)")
 
-    recovered_morse = cover_to_morse(cover)     # OUTPUT words -> morse (drops ender)
+    if mode == "letters":
+        recovered_morse = letters_chain(cover, letters)   # marker scan -> morse
+    else:
+        recovered_morse = cover_to_morse(cover)     # OUTPUT words -> morse (drops ender)
     decoded = morse_to_text(recovered_morse)    # morse -> text
     print(f"\nreversed morse : {recovered_morse!r}")
     print(f"decoded text   : {decoded!r}")
