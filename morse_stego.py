@@ -1414,6 +1414,66 @@ def _ellipsize(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _backed_off_state(state, morse, cfg):
+    """The escape route from a state pinned by its own pending fragment.
+
+    A state whose text ends in a lettered fragment can be a trap: the
+    fragment sits INSIDE the state's ids (the shortest prefix of the sim
+    that built the state ended inside the token carrying the fragment,
+    and salvage keeps that token whole), so failure memory -- which
+    only ever excludes tokens BEYOND a kept prefix -- can never exclude
+    it, and every retry seals the fragment the same wrong way. The
+    parent context (without the fragment's token) was consumed by the
+    pop and is never re-created, so the frontier can sit at one state
+    forever. Observed on a real-model run: the state " sunny with"
+    (offset 1, needing '.') failed 100 sims in a row with the frontier
+    holding 1 state, because "with" seals as '-' and the model offers
+    essentially no continuation that rescues it.
+
+    The backed-off state truncates the popped state's ids to just
+    before the FIRST token of the pending fragment and puts that token
+    in its failure memory instead, so a retry from the parent context
+    must diverge exactly where the trap was set. Attempts are charged
+    (popped attempts + 1): backing off is a failed attempt from the
+    parent context, and the rent keeps the escape route from
+    outranking fresh progress. Offset and pending are re-derived by
+    scoring the truncated text, as salvage derives them; logp is
+    prorated by token count (the state's aggregate cannot be itemised
+    per token -- the same approximation salvage uses for that case).
+    Returns None when the state carries no lettered pending fragment;
+    in letters mode pending is always "", so this never engages there."""
+    frag = state.pending
+    if not frag or not any(c.isalpha() for c in frag):
+        return None
+    cover_ids = state.ids[state.base:]
+    if not cover_ids:
+        return None
+    text = cfg.tok.decode(cover_ids)
+    if not text.endswith(frag):
+        return None                   # pending disagrees with the ids
+    frag_start = len(text) - len(frag)
+    keep = None
+    acc = 0
+    for i, tid in enumerate(cover_ids):
+        acc += len(_text(tid))
+        if acc > frag_start:
+            keep = i                  # the token holding the fragment's
+            break                     # first character: cut before it
+    if keep is None:
+        return None
+    b_ids = state.ids[:state.base + keep]
+    b_text = cfg.tok.decode(b_ids[state.base:])
+    _, b_prog, _ = _score_text(b_text, morse, 0, cfg)
+    n = len(cover_ids)
+    b_logp = state.logp * keep / n if n else 0.0
+    return _FrontierState(b_ids, state.base, offset=b_prog,
+                          pending=("" if cfg.mode == "letters" else
+                                   _trailing_fragment(b_text)),
+                          logp=b_logp, ntok=keep,
+                          excluded=state.excluded | {cover_ids[keep]},
+                          attempts=state.attempts + 1)
+
+
 def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     temperature=1.0, max_sims=200, sim_tokens=256,
                     mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
@@ -1445,12 +1505,30 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     take minutes; these lines are the difference between watching it
     work and wondering if it hung.
 
+    Sims SAMPLE by default: with seed=None an effective seed is
+    generated (and printed, progress permitting) and the sims sample
+    from their live sets at `temperature`; pass an explicit seed to
+    reproduce a run. Greedy choice survives only at the cfg level,
+    for direct _run_sim callers that build their own cfg.
+
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
     if mode == "letters":
         letters = _validate_letters(letters)
     tok, _ = get_model()
+    if seed is None:
+        # Sample by default (the user's call, after watching a greedy
+        # run sit on one state): with no RNG the token choice is the
+        # leader, so a retry from a state differs from the last attempt
+        # only in its excluded first token and the search degenerates
+        # into a line. A generated seed keeps the run reproducible
+        # after the fact -- it is printed in exactly the form --seed
+        # takes, so the run can be replayed verbatim.
+        seed = random.Random().getrandbits(31)
+        if progress:
+            print(f"[frontier] no --seed given; sampling with seed "
+                  f"{seed} (pass --seed {seed} to reproduce)", flush=True)
     cfg = _frontier_cfg(seed=seed, temperature=temperature, cap=cap,
                         top_k=top_k, floor=floor, sim_tokens=sim_tokens,
                         mass_cutoff=mass_cutoff, alpha=alpha, beta=beta,
@@ -1521,6 +1599,15 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             heartbeat()
             continue
         track(frontier.deposit(result.state))
+        if result.kind in ("failed", "stalled"):
+            # Backed-off salvage: if the popped state is pinned by a
+            # lettered pending fragment inside its own ids, also
+            # deposit the parent context with that fragment's first
+            # token excluded -- the escape route the sim's own salvage
+            # (which re-deposits the pinned state) cannot provide.
+            backed = _backed_off_state(state, morse, cfg)
+            if backed is not None:
+                track(frontier.deposit(backed))
         heartbeat()
     if best is not None:
         max_off = best.offset
@@ -1673,8 +1760,8 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
         if search == "frontier":
             # Frontier-relevant knobs: --floor/--top-k/--cap are the DFS's
             # (they reach the frontier only via its escape estimator).
-            print("Try a higher --sims, a --seed (for sampled, non-greedy "
-                  "sims), or a different --prompt.")
+            print("Try a higher --sims, a different --seed, "
+                  "or a different --prompt.")
         else:
             print("Try a lower --floor, a higher --top-k, or a higher --cap.")
         return 1
