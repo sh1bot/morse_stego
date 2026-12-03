@@ -8,8 +8,10 @@ Pipeline (all four stages on one command):
 
 The cover text is generated so that each whitespace *word's* terminal letter
 -- its last alphabetic character, punctuation disregarded -- spells one morse
-symbol of your string (vowel = dot, consonant = dash, y/g = gap; a word with
-no letters at all is filler and spells nothing), with a trailing
+symbol of your string (terminal letter in {d,n,o,t,y} = dot, in {e,g,s} =
+gap, any other letter = dash -- a frequency-matched re-spread, see
+morse_codec.wordtomorse; a word with no letters at all is filler and
+spells nothing), with a trailing
 sentence-ender. We then reverse the
 words back to morse and decode, and assert the result equals your (normalized)
 input. Because a symbol rides on a whole word -- which may be a couple of LM
@@ -93,7 +95,7 @@ def _classify(text):
 # reads only the terminal letter, so without this gate a token sequence is a
 # "complete word" the moment its terminal letter matches the slot. That admits
 # amputated contractions (" I" + "'" -> "I'", whose terminal letter 'i' makes
-# it a dot word even though it is no word at all), fill-in-the-blank runs
+# it a dash word even though it is no word at all), fill-in-the-blank runs
 # (" as" + "_______"), and BPE fragments that are never standalone words
 # (" th", " re", " st"). The gate runs only at
 # acceptance: a matching-but-unfinished string stays on the heap and may still
@@ -794,29 +796,67 @@ class _FallbackSource:
         self._lp = _next_logprobs(self._ids)
 
 
-def _cached_forward(model, ids, past):
-    """One KV-cached model pass: returns (past_key_values, log-prob
-    vector) for the position after `ids` -- the state's full context
-    when `past` is None (priming), a single new token against the stored
-    cache otherwise. The log-probs are computed exactly as
-    _next_logprobs computes them (log_softmax over the float logits)."""
+_UNPROBED = object()
+_DYNAMIC_CACHE_CLS = _UNPROBED
+
+
+def _dynamic_cache_cls():
+    """transformers' DynamicCache class, or None where it does not exist
+    (older transformers, or no transformers at all). Probed once and
+    cached at module level -- the import is not repeated per call."""
+    global _DYNAMIC_CACHE_CLS
+    if _DYNAMIC_CACHE_CLS is _UNPROBED:
+        try:
+            from transformers import DynamicCache
+            _DYNAMIC_CACHE_CLS = DynamicCache
+        except Exception:
+            _DYNAMIC_CACHE_CLS = None
+    return _DYNAMIC_CACHE_CLS
+
+
+def _cached_forward(model, ids, cache):
+    """One KV-cached model pass: returns (cache, log-prob vector) for the
+    position after `ids` -- the state's full context when `cache` is
+    None (priming), a single new token against the stored cache
+    otherwise. The log-probs are computed exactly as _next_logprobs
+    computes them (log_softmax over the float logits).
+
+    Prefers the transformers Cache API when available: a fresh
+    DynamicCache is passed as cache= at priming and the same (updated)
+    object is passed back on each step, with the updated cache taken
+    from the output (outputs.cache, else outputs.past_key_values, else
+    the object passed in -- a Cache is updated in place, so that is the
+    same cache either way). Passing past_key_values= is deprecated on
+    new transformers, so that kwarg is used only on the legacy path,
+    where DynamicCache cannot be imported."""
     import contextlib
     try:
         import torch
         grad = torch.no_grad()
     except Exception:
         grad = contextlib.nullcontext()
-    kw = {"use_cache": True}
-    if past is not None:
-        kw["past_key_values"] = past
+    cls = _dynamic_cache_cls()
     with grad:
+        if cls is not None:
+            if cache is None:
+                cache = cls()
+            out = model(_model_input(ids, model), use_cache=True,
+                        cache=cache)
+            new = getattr(out, "cache", None)
+            if new is None:
+                new = getattr(out, "past_key_values", None)
+            return (cache if new is None else new), \
+                _log_softmax_row(out.logits[0, -1])
+        kw = {"use_cache": True}
+        if cache is not None:
+            kw["past_key_values"] = cache
         out = model(_model_input(ids, model), **kw)
     return out.past_key_values, _log_softmax_row(out.logits[0, -1])
 
 
 class _CachedSource:
     """KV-cached distribution source: prime runs the model ONCE over the
-    state's full ids and keeps past_key_values; advance feeds the single
+    state's full ids and keeps the KV cache; advance feeds the single
     new token against that cache. A sim of n tokens therefore costs one
     full-length pass plus n-1 single-token passes, instead of n
     ever-longer full passes -- the O(n^2) recomputation _next_logprobs
@@ -824,26 +864,26 @@ class _CachedSource:
 
     def __init__(self, model):
         self._model = model
-        self._past = None
+        self._cache = None
         self._lp = None
 
     def prime(self, ids):
-        self._past, self._lp = _cached_forward(self._model, ids, None)
+        self._cache, self._lp = _cached_forward(self._model, ids, None)
         return self
 
     def topk(self, want):
         return _topk_pairs(self._lp, want)
 
     def advance(self, token_id):
-        self._past, self._lp = _cached_forward(self._model, [token_id],
-                                               self._past)
+        self._cache, self._lp = _cached_forward(self._model, [token_id],
+                                                self._cache)
 
 
 def _sim_source(ids):
     """A primed distribution source for one sim starting at `ids`.
 
     The KV-cached source is used when get_model() yields a real model;
-    if priming it fails for any reason (a model without past_key_values
+    if priming it fails for any reason (a model without KV-cache
     support, no torch, an unexpected output shape) the sim falls back to
     the plain _next_logprobs path, so the search never depends on the
     cache working."""

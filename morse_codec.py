@@ -55,13 +55,18 @@ def wordtomorse(word):
     "word + comma" fusion a gap carrier. That trick is retired: punctuation
     is decoration, it never carries a symbol itself, and a comma may be
     attached to any carrier without changing its symbol ("outside," is a
-    dot word, terminal letter 'e').
+    gap word, terminal letter 'e').
 
-    Dot   = terminal letter is a vowel.
-    Dash  = terminal letter is a consonant EXCEPT 'y' and 'g'.
-    Space = terminal letter is 'y' or 'g' -- both fall through to the gap so
-            that spaces, which are under pressure from the three-space word
-            separator, have more ways to be spelled.
+    The letter -> class sets are a frequency-matched re-spread (adopted
+    2026-12-03, replacing the original vowel/consonant classes): the class
+    shares of natural word endings (Brown corpus, token-weighted) roughly
+    match the symbol demand of typical English plaintext (~dot 39% /
+    dash 25% / gap 36%), so no class is starved or flooded.
+
+    Dot   = terminal letter in {d, n, o, t, y}      (~39% of word endings)
+    Space = terminal letter in {e, g, s}            (~36%)
+    Dash  = terminal letter in the remaining 18 letters,
+            {a, b, c, f, h, i, j, k, l, m, p, q, r, u, v, w, x, z}  (~25%)
     None  = the word contains no letters at all: it yields no symbol and is
             FILLER -- legitimate cover text that carries nothing, skipped
             by cover_to_morse and never counted in the offset.
@@ -76,11 +81,11 @@ def wordtomorse(word):
             break
     if last is None:
         return None
-    if last in "aeiou":
+    if last in "dnoty":
         return "."
-    if last in "bcdfhjklmnpqrstvwxz":         # note: no 'y' or 'g' (both gaps)
-        return "-"
-    return " "
+    if last in "egs":
+        return " "
+    return "-"
 
 
 def normalize(text):
