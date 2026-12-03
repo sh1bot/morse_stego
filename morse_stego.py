@@ -41,6 +41,7 @@ import heapq
 import math
 import os
 import random
+import re
 import sys
 from functools import lru_cache
 
@@ -64,7 +65,9 @@ def _classify(text):
     A word's content is unconstrained apart from the leading space that marks a
     boundary: since a symbol is read off the last letter, every token before the
     last is free. Only tokens with internal/trailing whitespace are rejected, so
-    the decoded text splits back into exactly the words we built."""
+    the decoded text splits back into exactly the words we built. That is the
+    token-level view only: whether an assembled string counts as a *finished*
+    word is decided separately by _is_complete_word() in word_candidates()."""
     if not text or "�" in text:            # reject partial-UTF-8 byte tokens
         return None
     leading = text[:1] == " "
@@ -74,6 +77,61 @@ def _classify(text):
     if core in ENDERS:
         return ("ender", core)
     return ("start" if leading else "cont", core)
+
+
+# --------------------------------------------------------------------------- #
+# Word completion gate -- a candidate is only a *word* if it is one.
+#
+# _classify() above accepts any non-space run as word content, and wordtomorse()
+# reads only the last character, so without this gate a token sequence is a
+# "complete word" the moment its last character matches the slot. That admits
+# amputated contractions (" I" + "'" -> "I'", a gap word: the apostrophe falls
+# through to the gap class), fill-in-the-blank runs (" as" + "_______"), bare
+# numbers and symbols (every non-letter ending is a gap), and BPE fragments
+# that are never standalone words (" th", " re", " st"). The gate runs only at
+# acceptance: a matching-but-unfinished string stays on the heap and may still
+# grow into a real word (" I'" -> "I'd", "I'm"), so contractions remain usable
+# as interiors. Only the acceptance decision changes.
+# --------------------------------------------------------------------------- #
+
+# Letters, with at most one internal apostrophe group (I'm, don't, o'clock)
+# and one trailing comma (the deliberate "word"+"," fusion). A trailing
+# apostrophe, hyphen or underscore never matches: those are openers, not ends.
+_WORD_RE = re.compile(r"^[A-Za-z]+('[A-Za-z]+)?,?$")
+_WORDS = None
+
+
+def _load_words():
+    """Wordlist for the completion gate, from words.txt beside this file.
+
+    words.txt is the distinct word types of the Brown corpus (lowercased, proper
+    nouns / acronyms / abbreviations dropped, common contractions added), so a
+    word is in it because it occurred in edited English prose. It is
+    replaceable: swap in SCOWL, wordfreq's top-N, or any other list of the same
+    one-word-per-line shape. If the file is absent the gate falls back to the
+    shape check alone (still kills I' and as_______, but lets th/re/st through).
+    """
+    global _WORDS
+    if _WORDS is None:
+        _WORDS = set()
+        try:
+            path = os.path.join(os.path.dirname(__file__), "words.txt")
+            with open(path, encoding="utf-8") as f:
+                _WORDS = {line.strip().lower() for line in f if line.strip()}
+        except OSError:
+            pass
+    return _WORDS
+
+
+def _is_complete_word(word):
+    """True if `word` may be emitted as a finished cover word."""
+    if not _WORD_RE.match(word):
+        return False
+    words = _load_words()
+    if not words:                              # no wordlist: shape gate only
+        return True
+    core = word[:-1] if word.endswith(",") else word
+    return core.lower() in words
 
 
 # --------------------------------------------------------------------------- #
@@ -197,12 +255,14 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
 
     A candidate is a word-start token plus up to cap-1 continuation tokens whose
     assembled form `matches` the position (its morse symbol, or a sentence-ender
-    when `ender`). Words of every length are gathered into ONE list and ranked by
-    cumulative logprob, so a natural fusion ("outside"+"," for a gap) can outrank
-    a single word, while a poor one ("for"+"no") cannot outrank a good single word.
-    We deepen (extend the best not-yet-matching openings) up to `max_passes`
-    forward passes, so a common position costs a single pass but fusions still get
-    a fair hearing."""
+    when `ender`) AND passes _is_complete_word(). Words of every length are
+    gathered into ONE list and ranked by cumulative logprob, so a natural fusion
+    ("outside"+"," for a gap) can outrank a single word, while a poor one
+    ("for"+"no") cannot outrank a good single word. A string that matches the
+    symbol but is not a complete word (" I'" for a gap) is not accepted; it
+    stays on the heap to grow into a real word instead. We deepen (extend the
+    best not-yet-matching openings) up to `max_passes` forward passes, so a
+    common position costs a single pass but fusions still get a fair hearing."""
     found = []
     heap = [(0.0, 0, [], "")]                # (-logp, tiebreak, added_ids, word)
     tie = passes = 0
@@ -228,7 +288,13 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
                 nword = word + core
             nlogp = logp + v
             if matches(nword):
-                found.append((added + [i], nlogp, nword))
+                if ender or _is_complete_word(nword):
+                    found.append((added + [i], nlogp, nword))
+                elif ntok + 1 < cap:
+                    # Matches the symbol but is not a finished word (" I'" for a
+                    # gap): keep growing it -- it may complete as "I'd" / "I'm".
+                    tie += 1
+                    heapq.heappush(heap, (-nlogp, tie, added + [i], nword))
             elif not ender and ntok + 1 < cap:
                 tie += 1
                 heapq.heappush(heap, (-nlogp, tie, added + [i], nword))
