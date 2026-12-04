@@ -467,20 +467,26 @@ class _SimResult:
 
     For 'failed'/'stalled'/'open', state is the raw salvage / advanced
     state (escape not yet estimated; the frontier computes it at deposit).
-    For 'complete', ids and logp describe the finished cover."""
+    For 'complete', ids and logp describe the finished cover. `settled`
+    holds the states the sim settled along the way (spec section 12):
+    one per new progress high it reached, each the verified prefix at
+    that point -- deposited by frontier_search alongside the result
+    state for every non-complete outcome."""
 
-    __slots__ = ("kind", "state", "ids", "logp")
+    __slots__ = ("kind", "state", "ids", "logp", "settled")
 
-    def __init__(self, kind, state=None, ids=None, logp=0.0):
+    def __init__(self, kind, state=None, ids=None, logp=0.0, settled=()):
         self.kind = kind
         self.state = state
         self.ids = ids
         self.logp = logp
+        self.settled = list(settled)
 
 
 def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
                   sim_tokens=256, mass_cutoff=0.95, alpha=1.0, beta=1.0,
                   rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32,
+                  settle_advance=4, ratchet_window=8,
                   mode="terminal", letters="jqz"):
     """Bundle the frontier search's parameters into one object.
 
@@ -502,6 +508,8 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.rent = rent
     cfg.lookahead = lookahead
     cfg.frontier_max = frontier_max
+    cfg.settle_advance = settle_advance   # section 12: early stop (0 = off)
+    cfg.ratchet_window = ratchet_window   # section 12: ratchet (0 = off)
     cfg.tok = None
     cfg.banned = set()
     cfg.extractor = None                  # set by frontier_search (spec 5b)
@@ -1154,6 +1162,17 @@ class _Frontier:
         for s in keep:
             self._push(s)
 
+    def prune_below(self, min_offset):
+        """Remove every state with offset < min_offset (the ratchet,
+        spec section 12). The heap needs no rebuilding: it is lazy, and
+        pop_best already skips entries whose key is no longer in the
+        states dict. Returns the number of states removed."""
+        doomed = [k for k, s in self.states.items()
+                  if s.offset < min_offset]
+        for k in doomed:
+            del self.states[k]
+        return len(doomed)
+
     def pop_best(self):
         """Remove and return the highest-scoring state, or None."""
         while self.heap:
@@ -1257,6 +1276,18 @@ def _run_sim(state, morse, cfg):
       the token that began the stall sequence there;
     - if the token budget runs out, the sim ends OPEN: its accumulated
       string, scored, becomes a deposited state.
+
+    Two section 12 mechanisms ride on the same loop. SETTLING: whenever
+    the scored progress passes a value this sim had not reached before,
+    the verified prefix at that moment (the token prefix covering the
+    current shortest_len, derived exactly as salvage derives a prefix)
+    is recorded in the result's `settled` list; frontier_search deposits
+    one state per record, so a sim that earns several symbols before
+    dying banks every one of them, not just its final salvage. EARLY
+    STOP: once the sim has advanced --settle-advance symbols past its
+    origin state's offset (0 disables), it ends OPEN on the spot --
+    banked progress is a good outcome, and the remaining tokens would
+    mostly be spent finding the failure.
     """
     m = len(morse)
     ids = list(state.ids)
@@ -1272,6 +1303,8 @@ def _run_sim(state, morse, cfg):
     first_pick = True
     used = 0
     applied = []                          # (token_id, logp) this sim added
+    settled = []                          # section 12: banked prefixes
+    settled_upto = state.offset           # progress already the origin's
     # The sim's distribution source, primed on the state's full context.
     # Advancing is lazy -- done at the top of the loop, only when another
     # choice is actually needed -- so a sim that ends on a token never
@@ -1289,45 +1322,34 @@ def _run_sim(state, morse, cfg):
                 return i + 1
         return len(spans)
 
-    def salvage(shortest, mode):
-        """Build the deposit state at the shortest prefix. Its offset and
+    def prefix_state(shortest, excluded, attempts):
+        """Build the state at the token prefix covering `shortest` chars
+        of the sim's text: tokens up to and including the one containing
+        that boundary, kept whole (ids are atomic). Its offset and
         pending fragment come from scoring its own string, so it is
-        re-scored on its own terms (spec 5). Its failure memory is the
-        first token BEYOND the kept prefix -- the first token of the
-        continuation that failed from this state, which is what a retry
-        must diverge from (spec 5); under shortest-prefix salvage that is
-        not necessarily the token whose addition triggered the failure.
-        mode "same" applies when the prefix is the popped state itself:
-        carry its failure memory (plus that token) and charge an attempt.
-        mode "fresh" is a new, longer prefix: no charge. mode "rented" is
-        the stall salvage: a new prefix that nevertheless consumed a
-        failed attempt, deposited with one attempt already against it."""
+        re-scored on its own terms (spec 5). One safeguard: if that
+        boundary token itself contains a completed failing word past
+        the boundary, keeping it would build a state whose own text
+        already fails, so it is dropped too -- the same accepted
+        token-granularity loss, one token further. The prefix's own
+        logp is the origin state's aggregate, plus the itemised
+        contributions of the tokens this sim applied within the kept
+        prefix; if the boundary falls inside the origin state's own
+        no-progress tail (keep < pre_count), its aggregate cannot be
+        itemised, so it is prorated by token count -- an approximation,
+        confined to that rare case. Salvage and the section 12 settled
+        states are both built here; they differ only in the failure
+        memory and attempts they carry."""
         keep = covering(shortest)
         while keep > 0:
             s_text = cfg.tok.decode(ids[state.base:state.base + keep])
-            s_longest, s_prog, _ = _score_text(s_text, morse, 0, cfg)
+            s_longest, _, _ = _score_text(s_text, morse, 0, cfg)
             if s_longest >= len(s_text):
                 break
             keep -= 1                     # boundary token born failed: drop
-        bad_token = (ids[state.base + keep]
-                     if state.base + keep < len(ids) else ids[-1])
         s_ids = ids[:state.base + keep]
         s_text = cfg.tok.decode(s_ids[state.base:])
         _, s_prog, _ = _score_text(s_text, morse, 0, cfg)
-        same = s_ids == state.ids
-        if same:
-            excluded = state.excluded | {bad_token}
-            attempts = state.attempts + 1
-        elif mode == "rented":
-            excluded, attempts = {bad_token}, 1
-        else:
-            excluded, attempts = {bad_token}, 0
-        # The prefix's own logp: the origin state's aggregate, plus the
-        # itemised contributions of the tokens this sim applied within
-        # the kept prefix. If the boundary falls inside the origin state's
-        # own no-progress tail (keep < pre_count), its aggregate cannot be
-        # itemised, so it is prorated by token count -- an approximation,
-        # confined to that rare case.
         pre_count = len(state.ids) - state.base
         if keep >= pre_count:
             s_logp = state.logp + sum(v for _, v in applied[:keep - pre_count])
@@ -1340,6 +1362,46 @@ def _run_sim(state, morse, cfg):
                                        _trailing_fragment(s_text)),
                               logp=s_logp, ntok=keep, excluded=excluded,
                               attempts=attempts)
+
+    def salvage(shortest, mode):
+        """Build the deposit state at the shortest prefix (the shared
+        derivation is prefix_state). Its failure memory is the first
+        token BEYOND the kept prefix -- the first token of the
+        continuation that failed from this state, which is what a retry
+        must diverge from (spec 5); under shortest-prefix salvage that is
+        not necessarily the token whose addition triggered the failure.
+        When the kept prefix is the popped state itself, its failure
+        memory is carried (plus that token) and an attempt is charged.
+        mode "rented" is the stall salvage: a new prefix that
+        nevertheless consumed a failed attempt, deposited with one
+        attempt already against it. Any other new prefix is "fresh":
+        no charge."""
+        st = prefix_state(shortest, (), 0)
+        keep = st.ntok
+        bad_token = (ids[state.base + keep]
+                     if state.base + keep < len(ids) else ids[-1])
+        if st.ids == state.ids:
+            st.excluded = state.excluded | {bad_token}
+            st.attempts = state.attempts + 1
+        elif mode == "rented":
+            st.excluded = {bad_token}
+            st.attempts = 1
+        else:
+            st.excluded = {bad_token}
+            st.attempts = 0
+        return st
+
+    def open_state():
+        """The sim's accumulated state, as the open outcome deposits
+        it: the whole accumulated string, scored, with the origin
+        state's failure memory kept only if nothing was applied."""
+        _, prog, _ = _score_text(text, morse, 0, cfg)
+        return _FrontierState(
+            ids, state.base, offset=prog,
+            pending=("" if cfg.mode == "letters" else
+                     _trailing_fragment(text)),
+            logp=logp, ntok=ntok,
+            excluded=state.excluded if ids == state.ids else ())
 
     while used < cfg.sim_tokens:
         if pending_advance is not None:
@@ -1361,7 +1423,8 @@ def _run_sim(state, morse, cfg):
         applied.append((tid, v))
         longest, progress, shortest = _score_text(text, morse, 0, cfg)
         if longest < len(text):
-            return _SimResult("failed", state=salvage(shortest, "same"))
+            return _SimResult("failed", state=salvage(shortest, "same"),
+                              settled=settled)
         if progress == m and cfg.mode == "letters":
             # Letters mode completes the moment the last marker lands:
             # there is no ender postcondition, and the cover ENDS at the
@@ -1385,7 +1448,8 @@ def _run_sim(state, morse, cfg):
             c_text = cfg.tok.decode(c_ids[state.base:])
             if letters_chain(c_text, cfg.letters) == morse:
                 return _SimResult("complete", ids=c_ids, logp=c_logp)
-            return _SimResult("failed", state=salvage(shortest, "same"))
+            return _SimResult("failed", state=salvage(shortest, "same"),
+                              settled=settled)
         if progress == m:
             # Chain earned: complete once the text actually ends -- a
             # sentence-ender, and no lettered fragment outstanding that
@@ -1395,18 +1459,34 @@ def _run_sim(state, morse, cfg):
                     and text.rstrip() and text.rstrip()[-1] in ENDERS):
                 if cover_to_morse(text) == morse:   # external verification
                     return _SimResult("complete", ids=ids, logp=logp)
-                return _SimResult("failed", state=salvage(shortest, "same"))
+                return _SimResult("failed", state=salvage(shortest, "same"),
+                                  settled=settled)
+        if progress > settled_upto:
+            # Settle along the sim (spec section 12): this token carried
+            # the sim to a progress high it had not reached before, so
+            # bank the verified prefix at this point -- a state with no
+            # failure memory and no attempts against it, since nothing
+            # has failed from it yet. (A record whose prefix coincides
+            # with the previous record's adds nothing; skip it.)
+            st = prefix_state(shortest, (), 0)
+            if not settled or settled[-1].ids != st.ids:
+                settled.append(st)
+            settled_upto = progress
+        if cfg.settle_advance > 0 \
+                and progress - state.offset >= cfg.settle_advance:
+            # Early stop (spec section 12): the sim has advanced far
+            # enough past its origin -- end it OPEN here, depositing
+            # the accumulated state (and the settled prefixes above)
+            # instead of spending the rest of its budget finding the
+            # failure, stall or token limit.
+            return _SimResult("open", state=open_state(), settled=settled)
         keep = covering(shortest)
         if len(spans) - keep > cfg.stall_tokens:
-            return _SimResult("stalled", state=salvage(shortest, "rented"))
+            return _SimResult("stalled", state=salvage(shortest, "rented"),
+                              settled=settled)
     if used == 0:
         return _SimResult("noop")         # no live token at the first step
-    _, progress, _ = _score_text(text, morse, 0, cfg)
-    return _SimResult("open", state=_FrontierState(
-        ids, state.base, offset=progress,
-        pending=("" if cfg.mode == "letters" else _trailing_fragment(text)),
-        logp=logp, ntok=ntok,
-        excluded=state.excluded if ids == state.ids else ()))
+    return _SimResult("open", state=open_state(), settled=settled)
 
 
 def _ellipsize(text, limit):
@@ -1479,7 +1559,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
                     rent=0.5, lookahead=3, stall_tokens=32, extractor=None,
                     mode="terminal", letters="jqz",
-                    progress_every=25, progress=True):
+                    progress_every=25, progress=True,
+                    settle_advance=4, ratchet_window=8):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -1511,6 +1592,14 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     reproduce a run. Greedy choice survives only at the cfg level,
     for direct _run_sim callers that build their own cfg.
 
+    Section 12 mechanisms: sims SETTLE as they go (every progress high
+    a sim reaches is deposited as its own state, alongside its result)
+    and STOP EARLY once they have advanced `settle_advance` symbols
+    past their origin (0 disables the stop); and after each sim the
+    RATCHET prunes every state more than `ratchet_window` symbols
+    behind the best offset ever deposited (0 disables the ratchet),
+    so the queue stops re-litigating the opening symbols.
+
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -1534,6 +1623,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                         mass_cutoff=mass_cutoff, alpha=alpha, beta=beta,
                         rent=rent, lookahead=lookahead,
                         frontier_max=frontier_max, stall_tokens=stall_tokens,
+                        settle_advance=settle_advance,
+                        ratchet_window=ratchet_window,
                         mode=mode, letters=letters)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
@@ -1582,6 +1673,15 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                   f"{len(frontier)} states, best so far: "
                   f"\"{_ellipsize(cover_of(best), 120)}\"", flush=True)
 
+    def ratchet():
+        # The ratchet (spec section 12): prune every state that has
+        # fallen more than the window behind the best offset EVER
+        # deposited. The best state itself is never pruned (its offset
+        # is the threshold plus the window). len(frontier) -- and so
+        # the heartbeat and diagnostics -- reflects the pruning.
+        if cfg.ratchet_window > 0:
+            frontier.prune_below(best_offset - cfg.ratchet_window)
+
     track(frontier.deposit(_FrontierState(list(start), len(start))),
           announce=False)
     for _ in range(max_sims):
@@ -1596,9 +1696,16 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if result.kind == "noop":
             state.attempts += 1           # nowhere to go: charge rent, retry
             track(frontier.deposit(state))
+            ratchet()
             heartbeat()
             continue
         track(frontier.deposit(result.state))
+        for st in result.settled:
+            # Settle along the sim (spec section 12): every progress
+            # high the sim reached is a state in its own right. A
+            # record that coincides with the result state (or another
+            # record) merges into it via the frontier's keying.
+            track(frontier.deposit(st))
         if result.kind in ("failed", "stalled"):
             # Backed-off salvage: if the popped state is pinned by a
             # lettered pending fragment inside its own ids, also
@@ -1608,6 +1715,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             backed = _backed_off_state(state, morse, cfg)
             if backed is not None:
                 track(frontier.deposit(backed))
+        ratchet()
         heartbeat()
     if best is not None:
         max_off = best.offset
@@ -1629,7 +1737,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
-         mode="terminal", letters="jqz", progress_every=25, progress=True):
+         mode="terminal", letters="jqz", progress_every=25, progress=True,
+         settle_advance=4, ratchet_window=8):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -1670,7 +1779,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             mass_cutoff=mass_cutoff, frontier_max=frontier_max, alpha=alpha,
             beta=beta, rent=rent, lookahead=lookahead,
             stall_tokens=stall_tokens, mode=mode, letters=letters,
-            progress_every=progress_every, progress=progress)
+            progress_every=progress_every, progress=progress,
+            settle_advance=settle_advance, ratchet_window=ratchet_window)
     return norm, morse, text, cover, logp, ok
 
 
@@ -1700,6 +1810,8 @@ def main(argv=None):
     p.add_argument("--rent", type=float, default=0.5, help="frontier: score charged per failed attempt from a state")
     p.add_argument("--lookahead", type=int, default=3, help="frontier: symbols ahead the escape-mass estimator looks")
     p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
+    p.add_argument("--settle-advance", type=int, default=4, help="frontier: a sim stops early (depositing what it has) once it has advanced this many symbols past its starting offset; 0 disables the early stop")
+    p.add_argument("--ratchet-window", type=int, default=8, help="frontier: prune states more than this many symbols behind the best offset ever reached; 0 disables the ratchet")
     p.add_argument("--progress-every", type=int, default=25, help="frontier: print a heartbeat status line (sims, elapsed, max offset, best cover so far) every N sims; 0 disables heartbeats, new-best lines still print")
     p.add_argument("--no-progress", action="store_true", help="frontier: disable all live progress lines (new-best and heartbeat)")
     p.add_argument("--mode", choices=("terminal", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
@@ -1742,7 +1854,9 @@ def main(argv=None):
             rent=args.rent, lookahead=args.lookahead,
             stall_tokens=args.stall_tokens, mode=args.mode,
             letters=args.letters, progress_every=args.progress_every,
-            progress=not args.no_progress)
+            progress=not args.no_progress,
+            settle_advance=args.settle_advance,
+            ratchet_window=args.ratchet_window)
         rc = max(rc, report(text, cover, logp, morse, norm, ok,
                             mode=args.mode, letters=args.letters,
                             search=args.search))
