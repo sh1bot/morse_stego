@@ -307,9 +307,9 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
     while heap and passes < max_passes:
         neg, _, added, word = heapq.heappop(heap)
         logp, ntok = -neg, len(added)
-        topv, topi = _next_logprobs(ids + added).topk(top_k)
+        pairs = _topk_pairs(_next_logprobs(ids + added), top_k)
         passes += 1
-        for v, i in zip(topv.tolist(), topi.tolist()):
+        for v, i in pairs:
             if v < floor or i in banned:
                 continue
             cls = _classify(_text(i))
@@ -1025,8 +1025,7 @@ def _trailing_fragment(text):
 
 def _token_candidates(ids, want):
     """The `want` best next tokens as (logp, token_id) pairs, best first."""
-    vals, idx = _next_logprobs(ids).topk(want)
-    return list(zip(vals.tolist(), idx.tolist()))
+    return _topk_pairs(_next_logprobs(ids), want)
 
 
 # --------------------------------------------------------------------------- #
@@ -1053,6 +1052,9 @@ class _LogVec:
 
     def __init__(self, vals):
         self._vals = vals
+
+    def __len__(self):
+        return len(self._vals)
 
     def topk(self, want):
         order = sorted(range(len(self._vals)),
@@ -1091,8 +1093,16 @@ def _model_input(ids, model):
 
 
 def _topk_pairs(lp, want):
-    """The `want` best (logp, token_id) pairs of a log-prob vector."""
-    vals, idx = lp.topk(want)
+    """The `want` best (logp, token_id) pairs of a log-prob vector.
+
+    The request is clamped to the vector's length: a model whose logits
+    row is shorter than the caller's widest ask (the mass-adaptive
+    widening in _choose_token reaches 12,800) returns everything it has
+    instead of raising -- callers already treat "fewer pairs than
+    wanted" as "that was the whole distribution". A torch tensor's topk
+    raises on an oversize k; the pure-python _LogVec tolerates it, which
+    is why the stub harness never saw this."""
+    vals, idx = lp.topk(min(want, len(lp)))
     return list(zip(vals.tolist(), idx.tolist()))
 
 
