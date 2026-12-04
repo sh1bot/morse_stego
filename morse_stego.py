@@ -441,11 +441,11 @@ class _FrontierState:
 
     __slots__ = ("ids", "base", "offset", "pending", "frag_logp", "frag_ntok",
                  "logp", "ntok", "excluded", "attempts", "escape", "next_mass",
-                 "guided")
+                 "guided", "finished")
 
     def __init__(self, ids, base, offset=0, pending="", frag_logp=0.0,
                  frag_ntok=0, logp=0.0, ntok=0, excluded=(), attempts=0,
-                 guided=False):
+                 guided=False, finished=False):
         self.ids = list(ids)
         self.base = base                  # len(prompt ids); cover starts here
         self.offset = offset              # chain symbols earned (== words in)
@@ -461,6 +461,10 @@ class _FrontierState:
         self.guided = guided              # section 13: a guided step (one
                                           # word_candidates call) has already
                                           # been spent from this state
+        self.finished = finished          # section 14: a finisher step has
+                                          # already been tried from this
+                                          # state (one symbol left, no
+                                          # candidate verified)
 
     def key(self):
         return tuple(self.ids)
@@ -691,6 +695,39 @@ def decode_cover_letters(cover, letters="jqz"):
     """Letters-mode cover text -> hidden string, in one call (the
     letters-mode counterpart of morse_codec.decode_cover)."""
     return morse_to_text(letters_chain(cover, letters))
+
+
+def _cover_symbols(text, extractor):
+    """Decode a cover text to its symbol LIST (spec section 14): one
+    symbol per carrier word, read with the codec's own machinery --
+    message_words strips the trailing sentence-ender (the postcondition
+    slot, not part of the message) and the extractor's feed classifies
+    each remaining word, filler (feed -> None) skipped. Working at the
+    symbol-list level, not on the joined morse string, keeps the
+    comparison positional: one list entry per carrier word, so the
+    letter/word-gap structure can never smear symbols into a false
+    prefix."""
+    return [sym for word in message_words(text)
+            if (sym := extractor.feed(word)) is not None]
+
+
+def _verify_cover_prefix(text, morse, cfg):
+    """Prefix verification (spec section 14): True iff the first
+    len(morse) symbols of `text`'s decoded symbol stream equal the
+    chain.
+
+    DECODER CONTRACT: the decoder reads exactly len(chain) symbols
+    from a cover and ignores the rest -- symbols past the chain are
+    trailing noise, legitimate cover text the message does not use.
+    That decouples the end of the text from the end of the message: a
+    cover completes when its text ends with a sentence-ender sometime
+    after the completing word, whatever lettered words intervene.
+    cover_to_morse itself is unchanged; the prefix comparison lives
+    here, in the frontier's verifier. (Letters mode keeps its own
+    exact check where its sims complete: a letters cover ends AT the
+    completing prefix, so it has no trailing symbols to ignore.)"""
+    symbols = _cover_symbols(text, cfg.extractor)
+    return symbols[:len(morse)] == list(morse)
 
 
 def _validate_letters(letters):
@@ -1196,8 +1233,10 @@ class _Frontier:
                 old.attempts = state.attempts
             old.excluded |= state.excluded
             old.guided = old.guided or state.guided   # a guided step spent
-            self._push(old)                           # from either history
-            return old                                # stays spent (sec. 13)
+            old.finished = old.finished or state.finished  # or a finisher
+            self._push(old)                           # step, from either
+            return old                                # history, stays spent
+                                                      # (sec. 13/14)
         self.states[key] = state
         self._push(state)
         if (self.cfg.frontier_max is not None
@@ -1317,9 +1356,17 @@ def _run_sim(state, morse, cfg):
       failing word past the boundary, keeping it would deposit a state
       whose own text already fails, so it is dropped too -- the same
       accepted token-granularity loss, one token further;
-    - if the string has earned the whole chain and ends in a
-      sentence-ender with no lettered fragment outstanding, the sim is
-      COMPLETE, subject to verification through cover_to_morse;
+    - if the string has earned the whole chain at some prefix and the
+      accumulated text ends in a sentence-ender, the sim is COMPLETE
+      (terminal mode, spec section 14): lettered words between the
+      completing word and the ender are trailing noise, which the
+      decoder contract ignores, so a token that "fails" only past the
+      chain's end does not fail the sim at all -- it keeps running,
+      with the early-stop and stall terminations disarmed, until it
+      lands an ender, and completion is granted only when the FULL
+      text passes prefix verification (_verify_cover_prefix). A sim
+      that earns the whole chain but never lands an ender does not
+      complete; its settled deposits stand as usual;
     - if the consumed tokens outgrow the shortest prefix by more than
       --stall-tokens (counted in tokens past the token containing the
       shortest_len boundary), the sim has STALLED: a string can be wholly
@@ -1355,6 +1402,12 @@ def _run_sim(state, morse, cfg):
         spans.append(acc)
     first_pick = True
     used = 0
+    # The most progress any prefix of this sim's text has earned (spec
+    # section 14), the popped state's own text included: a state banked
+    # at the chain's end completes with any ender-ending continuation,
+    # and a sim that earned the final symbol before wandering into
+    # trailing noise is judged by its best prefix, not its last score.
+    _, best_progress, _ = _score_text(text, morse, 0, cfg)
     applied = []                          # (token_id, logp) this sim added
     settled = []                          # section 12: banked prefixes
     settled_upto = state.offset           # progress already the origin's
@@ -1410,11 +1463,21 @@ def _run_sim(state, morse, cfg):
             s_logp = state.logp * keep / pre_count
         else:
             s_logp = 0.0
-        return _FrontierState(s_ids, state.base, offset=s_prog,
-                              pending=("" if cfg.mode == "letters" else
-                                       _trailing_fragment(s_text)),
-                              logp=s_logp, ntok=keep, excluded=excluded,
-                              attempts=attempts)
+        st = _FrontierState(s_ids, state.base, offset=s_prog,
+                            pending=("" if cfg.mode == "letters" else
+                                     _trailing_fragment(s_text)),
+                            logp=s_logp, ntok=keep, excluded=excluded,
+                            attempts=attempts)
+        if s_ids == state.ids:
+            # The prefix IS the popped state itself (a same-context
+            # salvage): its one-shot steps stay spent. The guided and
+            # finisher flags are properties of the context, not of
+            # the route that re-deposited it -- otherwise a failure
+            # cycle that salvages back to the same ids would re-arm
+            # both steps every pop (sections 13/14).
+            st.guided = state.guided
+            st.finished = state.finished
+        return st
 
     def salvage(shortest, mode):
         """Build the deposit state at the shortest prefix (the shared
@@ -1475,9 +1538,36 @@ def _run_sim(state, morse, cfg):
         spans.append(len(text))
         applied.append((tid, v))
         longest, progress, shortest = _score_text(text, morse, 0, cfg)
+        if progress > best_progress:
+            best_progress = progress
+        if cfg.mode == "terminal" and best_progress == m \
+                and text.rstrip() and text.rstrip()[-1] in ENDERS \
+                and _verify_cover_prefix(text, morse, cfg):
+            # Trailing-noise completion (spec section 14): the chain
+            # was fully earned at some prefix of this sim and the text
+            # has now ended with a sentence-ender; whatever lettered
+            # words intervened between the completing word and the
+            # ender are trailing noise, which the decoder contract
+            # ignores. The cover is the FULL text, and it is returned
+            # only because the prefix verification -- the frontier's
+            # own verifier, not the scorer -- confirmed it. If that
+            # verification somehow fails, do not complete: fall
+            # through to the ordinary outcome handling below.
+            return _SimResult("complete", ids=ids, logp=logp)
         if longest < len(text):
-            return _SimResult("failed", state=salvage(shortest, "same"),
-                              settled=settled)
+            if cfg.mode == "terminal" and best_progress == m:
+                # This token "failed" only past the chain's end: an
+                # extra carrier after the completing word is trailing
+                # noise (spec section 14), not a failure. Keep running
+                # -- the sim can still land the ender that completes
+                # it -- with the early-stop and stall terminations
+                # below disarmed for the same reason: from here the
+                # sim's only remaining job is the ender, and the token
+                # budget still bounds it.
+                pass
+            else:
+                return _SimResult("failed", state=salvage(shortest, "same"),
+                                  settled=settled)
         if progress == m and cfg.mode == "letters":
             # Letters mode completes the moment the last marker lands:
             # there is no ender postcondition, and the cover ENDS at the
@@ -1503,17 +1593,11 @@ def _run_sim(state, morse, cfg):
                 return _SimResult("complete", ids=c_ids, logp=c_logp)
             return _SimResult("failed", state=salvage(shortest, "same"),
                               settled=settled)
-        if progress == m:
-            # Chain earned: complete once the text actually ends -- a
-            # sentence-ender, and no lettered fragment outstanding that
-            # could still seal as an extra carrier.
-            frag = _trailing_fragment(text)
-            if (not any(c.isalpha() for c in frag)
-                    and text.rstrip() and text.rstrip()[-1] in ENDERS):
-                if cover_to_morse(text) == morse:   # external verification
-                    return _SimResult("complete", ids=ids, logp=logp)
-                return _SimResult("failed", state=salvage(shortest, "same"),
-                                  settled=settled)
+        # (Terminal mode has no progress == m block here any more: the
+        # trailing-noise completion check above subsumes the old strict
+        # rule -- chain earned + ender + no lettered fragment + exact
+        # cover_to_morse equality -- which is now one way, not the only
+        # way, for that check's prefix verification to pass.)
         if progress > settled_upto:
             # Settle along the sim (spec section 12): this token carried
             # the sim to a progress high it had not reached before, so
@@ -1526,15 +1610,19 @@ def _run_sim(state, morse, cfg):
                 settled.append(st)
             settled_upto = progress
         if cfg.settle_advance > 0 \
-                and progress - state.offset >= cfg.settle_advance:
+                and progress - state.offset >= cfg.settle_advance \
+                and not (cfg.mode == "terminal" and best_progress == m):
             # Early stop (spec section 12): the sim has advanced far
             # enough past its origin -- end it OPEN here, depositing
             # the accumulated state (and the settled prefixes above)
             # instead of spending the rest of its budget finding the
-            # failure, stall or token limit.
+            # failure, stall or token limit. Disarmed once the chain
+            # is fully earned (spec section 14): stopping there would
+            # strand a completed chain one ender short of a cover.
             return _SimResult("open", state=open_state(), settled=settled)
         keep = covering(shortest)
-        if len(spans) - keep > cfg.stall_tokens:
+        if len(spans) - keep > cfg.stall_tokens \
+                and not (cfg.mode == "terminal" and best_progress == m):
             return _SimResult("stalled", state=salvage(shortest, "rented"),
                               settled=settled)
     if used == 0:
@@ -1623,6 +1711,68 @@ def _backed_off_state(state, morse, cfg, charge=True):
                           attempts=attempts)
 
 
+def _finisher_attempt(state, morse, cfg):
+    """The finisher step (spec section 14): try to complete a
+    one-symbol-left state deliberately, without running a sim.
+
+    word_candidates(ender=True) yields only bare sentence-enders --
+    that is its DFS contract, where the ender is a separate placement
+    after the final word -- so no single call can return a candidate
+    that both carries the last symbol and ends the sentence. A
+    finishing candidate is therefore assembled exactly as the DFS
+    assembles it (a final word, then an ender placement), in two
+    cases:
+
+    1. the state's own trailing fragment is already a gate-passing
+       word of the needed class, merely unsealed: one ender placement
+       seals it and ends the sentence;
+    2. a ranked final word of the needed class (word_candidates with
+       ender=False, the guided step's call), followed by an ender
+       placement from the extended context.
+
+    Each assembled full text is prefix-verified
+    (_verify_cover_prefix); the first that verifies wins. Returns
+    (ids, logp) for the finished cover, or None when no candidate
+    verifies. Bounded cost: one word call plus at most
+    guide_words + 1 ender calls per one-symbol-left state (an ender
+    call is a single pass in practice: its heap never deepens)."""
+    sym = morse[-1]
+    tok = cfg.tok
+
+    def ender_from(ids):
+        cands = word_candidates(ids, lambda w: w.strip() in ENDERS, True,
+                                cfg.cap, cfg.top_k, cfg.floor, cfg.banned,
+                                cfg.rng, cfg.temperature, 4 * cfg.cap)
+        return cands[0] if cands else None
+
+    def verifies(ids):
+        return _verify_cover_prefix(tok.decode(ids[state.base:]),
+                                    morse, cfg)
+
+    text = tok.decode(state.ids[state.base:])
+    frag = _trailing_fragment(text)
+    if frag and _is_complete_word(frag) \
+            and cfg.extractor.feed(frag) == sym:
+        ender = ender_from(state.ids)
+        if ender is not None:
+            ids = state.ids + list(ender[0])
+            if verifies(ids):
+                return ids, state.logp + ender[1]
+    words = word_candidates(
+        state.ids, lambda w: cfg.extractor.feed(w) == sym, False,
+        cfg.cap, cfg.top_k, cfg.floor, cfg.banned, cfg.rng,
+        cfg.temperature, 4 * cfg.cap)
+    for add_ids, lp, _word in words[:cfg.guide_words]:
+        ids = state.ids + list(add_ids)
+        ender = ender_from(ids)
+        if ender is None:
+            continue
+        ids = ids + list(ender[0])
+        if verifies(ids):
+            return ids, state.logp + lp + ender[1]
+    return None
+
+
 def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     temperature=1.0, max_sims=200, sim_tokens=256,
                     mass_cutoff=0.95, frontier_max=None, alpha=1.0, beta=1.0,
@@ -1683,6 +1833,18 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     word of the needed class appended, the source re-deposited marked
     guided so it can still be simmed. A guided step counts as one sim
     for the budget and the heartbeats.
+
+    Section 14 mechanisms: completion is PREFIX-WISE (terminal mode):
+    a sim whose text earned the whole chain at some prefix and later
+    ends with a sentence-ender completes with its FULL text, trailing
+    noise and all, once the text passes _verify_cover_prefix -- the
+    decoder reads exactly len(chain) symbols and ignores the rest.
+    And a state popped at one symbol left is FINISHED deliberately,
+    once: _finisher_attempt assembles ranked final-word + ender
+    candidates and returns the first that prefix-verifies, no sim
+    run; if none verifies, the state is re-deposited marked finished
+    and a normal sim proceeds for that pop. A finisher attempt counts
+    as one sim for the budget and the heartbeats.
 
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
@@ -1786,6 +1948,34 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if state is None:
             break
         sims_run += 1
+        if (cfg.mode == "terminal" and state.offset == len(morse) - 1
+                and not state.finished):
+            # The finisher step (spec section 14): one symbol left.
+            # Rather than hoping a sim lands the final word and an
+            # ender in the right order, assemble the ending
+            # deliberately -- ranked final words and ender placements
+            # from word_candidates, each prefix-verified -- and
+            # return the first that verifies, no sim run. If none
+            # verifies, the state is re-deposited marked finished
+            # (the flag OR-s on merge, like guided) and a normal sim
+            # proceeds for this same pop; the attempt has already
+            # been charged as this pop's sim (sims_run above).
+            found = _finisher_attempt(state, morse, cfg)
+            if found is not None:
+                f_ids, f_logp = found
+                return (tok.decode(f_ids), tok.decode(f_ids[len(start):]),
+                        f_logp, True)
+            marked = _FrontierState(
+                state.ids, state.base, offset=state.offset,
+                pending=state.pending, frag_logp=state.frag_logp,
+                frag_ntok=state.frag_ntok, logp=state.logp,
+                ntok=state.ntok, excluded=state.excluded,
+                attempts=state.attempts, guided=state.guided,
+                finished=True)
+            marked.escape, marked.next_mass = state.escape, \
+                state.next_mass
+            track(frontier.deposit(marked))
+            state.finished = True
         if (cfg.mode == "terminal" and cfg.guide_after > 0
                 and not state.guided
                 and state.attempts >= cfg.guide_after
@@ -1811,7 +2001,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     pending=state.pending, frag_logp=state.frag_logp,
                     frag_ntok=state.frag_ntok, logp=state.logp,
                     ntok=state.ntok, excluded=state.excluded,
-                    attempts=state.attempts, guided=True)
+                    attempts=state.attempts, guided=True,
+                    finished=state.finished)
                 marked.escape, marked.next_mass = state.escape, \
                     state.next_mass
                 track(frontier.deposit(marked))
