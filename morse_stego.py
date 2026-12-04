@@ -717,7 +717,8 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
                   rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32,
                   settle_advance=4, ratchet_window=8,
                   guide_after=3, guide_words=3,
-                  mode="terminal", letters="jqz"):
+                  mode="terminal", letters="jqz",
+                  cursor=True, locality_window=8):
     """Bundle the frontier search's parameters into one object.
 
     tok/banned are filled in by frontier_search once the model is loaded;
@@ -748,6 +749,9 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.mode = mode                       # "terminal" / "second" (word
                                           # modes) or "letters" (5e)
     cfg.letters = letters                 # marker letters, dot/dash/gap order
+    cfg.cursor = cursor                   # section 19: one shared KV cache
+    cfg.locality_window = locality_window  # section 19: pop-time window
+    cfg.cursor_state = _Cursor() if cursor else None
     return cfg
 
 
@@ -1185,20 +1189,201 @@ def _cached_forward(model, ids, cache):
     return out.past_key_values, _log_softmax_row(out.logits[0, -1])
 
 
+def _common_prefix_len(a, b):
+    """Length of the longest common prefix of two token-id sequences."""
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _crop_cache(cache, n):
+    """Rewind `cache` to its first `n` positions; returns the (possibly
+    new) cache object.
+
+    Two shapes are understood: a transformers Cache with a crop()
+    method (DynamicCache and friends -- crop rewrites it in place, and
+    may return the cache or None), and a legacy past_key_values tuple
+    of per-layer (key, value) tensors, sliced on the sequence
+    dimension (dim 2). Anything else raises. Some caches cannot be
+    rewound at all -- a hybrid SSM cache's recurrent state is a
+    function of every token seen, and no crop un-runs it -- and the
+    caller treats a raise as exactly that verdict, not as an error to
+    retry."""
+    crop = getattr(cache, "crop", None)
+    if callable(crop):
+        out = crop(n)
+        return cache if out is None else out
+    if isinstance(cache, tuple):
+        return tuple((k[:, :, :n], v[:, :, :n]) for k, v in cache)
+    raise TypeError(f"cannot crop a cache of type {type(cache).__name__}")
+
+
+class _Cursor:
+    """The run's ONE KV cache, kept as a cursor over the state tree
+    (spec section 19).
+
+    A frontier run is a walk over a tree of token contexts: every
+    state extends the prompt, and sibling states share their ancestry.
+    Instead of every sim priming a private cache from token zero and
+    discarding it, the run keeps a single cache and MOVES it. The
+    cursor records the ids its cache currently represents; move_to
+    repositions it:
+
+    - target == cursor: the stored lp is served as-is (an exact hit,
+      zero model work);
+    - target ahead (cursor ids are a prefix): ONE forward over the
+      unshared suffix;
+    - target behind or divergent: the cache is rewound by cropping
+      to the longest common prefix, then the target's tail is
+      forwarded in one call. An ANCESTOR target is the special case:
+      rewind to len(target) - 1 and replay the single last token,
+      because the lp at a position is only produced by a forward that
+      ENDS there.
+
+    A cache that cannot be cropped degrades to full re-primes on
+    backward moves only (the first failed crop is remembered; later
+    backward moves do not retry it) -- forward moves keep working.
+    Any forward failure invalidates the cursor (it resets to empty)
+    and propagates, so the sim that asked for the move falls back to
+    the uncached source and the search never depends on the cursor
+    working. Later sims may retry the cursor from empty.
+
+    The counters make the saving measurable: moves, exact hits,
+    tokens forwarded by moves, tokens cropped by rewinds, full
+    re-primes, and the naive baseline -- the sum of len(ids) over all
+    move targets, i.e. what priming every sim from scratch (the
+    pre-section-19 behaviour) would have forwarded."""
+
+    def __init__(self):
+        self._model = None                # bound lazily, like _sim_source
+        self._cache = None
+        self.ids = []                     # what the cache represents
+        self._lp = None                   # log-prob row at the cursor head
+        self._crop_failed = False         # this run's cache can't rewind
+        self.used = False                 # any move has succeeded
+        self.moves = 0
+        self.exact_hits = 0
+        self.tokens_forwarded = 0
+        self.tokens_cropped = 0
+        self.reprimes = 0
+        self.naive_tokens = 0
+
+    def _bind(self):
+        if self._model is None:
+            _, model = get_model()
+            if model is None:
+                raise RuntimeError("no model for the cursor to bind")
+            self._model = model
+        return self._model
+
+    def _invalidate(self):
+        self._cache = None
+        self.ids = []
+        self._lp = None
+
+    def move_to(self, ids):
+        """Reposition the cursor at `ids`; return the log-prob row for
+        the position after `ids`. Raises (with the cursor reset to
+        empty) if a forward fails."""
+        model = self._bind()
+        ids = list(ids)
+        self.moves += 1
+        self.naive_tokens += len(ids)
+        if self._cache is not None and ids == self.ids:
+            self.exact_hits += 1
+            self.used = True
+            return self._lp
+        try:
+            if self._cache is None:
+                self._cache, self._lp = _cached_forward(model, ids, None)
+                self.tokens_forwarded += len(ids)
+            else:
+                common = _common_prefix_len(self.ids, ids)
+                if common == len(self.ids):
+                    # Extension: forward only the unshared suffix.
+                    self._cache, self._lp = _cached_forward(
+                        model, ids[common:], self._cache)
+                    self.tokens_forwarded += len(ids) - common
+                else:
+                    # Backward or divergent: rewind, then forward the
+                    # target's tail. An ancestor target replays its
+                    # last token (see the class docstring).
+                    rewind = len(ids) - 1 if common == len(ids) else common
+                    cropped = False
+                    if not self._crop_failed:
+                        try:
+                            self._cache = _crop_cache(self._cache, rewind)
+                            cropped = True
+                        except Exception:
+                            # Not a verdict on the run, only on this
+                            # cache type: remember it and re-prime
+                            # below; later backward moves skip the
+                            # attempt. (A crop that half-mutated the
+                            # cache before raising is harmless -- the
+                            # re-prime replaces the object wholesale.)
+                            self._crop_failed = True
+                    if cropped:
+                        self.tokens_cropped += len(self.ids) - rewind
+                        self._cache, self._lp = _cached_forward(
+                            model, ids[rewind:], self._cache)
+                        self.tokens_forwarded += len(ids) - rewind
+                    else:
+                        self._cache, self._lp = _cached_forward(
+                            model, ids, None)
+                        self.tokens_forwarded += len(ids)
+                        self.reprimes += 1
+        except Exception:
+            self._invalidate()
+            raise
+        self.ids = ids
+        self.used = True
+        return self._lp
+
+    def advance(self, token_id):
+        """Feed one token at the cursor head (a sim's chosen token);
+        return the new log-prob row. On failure the cursor is
+        invalidated and the error propagates, exactly as a private
+        source's advance failure propagates today -- but the cursor is
+        left empty rather than poisoned, so later sims start clean."""
+        model = self._bind()
+        try:
+            self._cache, self._lp = _cached_forward(
+                model, [token_id], self._cache)
+        except Exception:
+            self._invalidate()
+            raise
+        self.ids = self.ids + [token_id]
+        return self._lp
+
+
 class _CachedSource:
     """KV-cached distribution source: prime runs the model ONCE over the
     state's full ids and keeps the KV cache; advance feeds the single
     new token against that cache. A sim of n tokens therefore costs one
     full-length pass plus n-1 single-token passes, instead of n
     ever-longer full passes -- the O(n^2) recomputation _next_logprobs
-    imposes on every sim."""
+    imposes on every sim.
 
-    def __init__(self, model):
+    With a cursor (spec section 19) the source is a thin adapter over
+    the run's shared cache instead: prime MOVES the cursor to the
+    state's ids, topk reads the cursor's lp, advance feeds the token
+    to the cursor -- and when the sim ends, the cursor stays wherever
+    the sim finished, ready for the next sim to move from there.
+    Without one, the cache is private to the sim, as before."""
+
+    def __init__(self, model=None, cursor=None):
         self._model = model
+        self._cursor = cursor
         self._cache = None
         self._lp = None
 
     def prime(self, ids):
+        if self._cursor is not None:
+            self._lp = self._cursor.move_to(ids)
+            return self
         self._cache, self._lp = _cached_forward(self._model, ids, None)
         return self
 
@@ -1206,18 +1391,34 @@ class _CachedSource:
         return _topk_pairs(self._lp, want)
 
     def advance(self, token_id):
-        self._cache, self._lp = _cached_forward(self._model, [token_id],
-                                                self._cache)
+        if self._cursor is not None:
+            self._lp = self._cursor.advance(token_id)
+        else:
+            self._cache, self._lp = _cached_forward(self._model,
+                                                    [token_id],
+                                                    self._cache)
 
 
-def _sim_source(ids):
+def _sim_source(ids, cfg=None):
     """A primed distribution source for one sim starting at `ids`.
 
     The KV-cached source is used when get_model() yields a real model;
     if priming it fails for any reason (a model without KV-cache
     support, no torch, an unexpected output shape) the sim falls back to
     the plain _next_logprobs path, so the search never depends on the
-    cache working."""
+    cache working.
+
+    When the run's cursor is enabled (spec section 19) the cached
+    source is backed by the cursor: priming moves the shared cache to
+    `ids`. A failed move has already reset the cursor, and the sim
+    falls back directly -- it does not retry with a private cache,
+    since the failure was the model's, not the cursor's."""
+    cursor = getattr(cfg, "cursor_state", None) if cfg is not None else None
+    if cursor is not None:
+        try:
+            return _CachedSource(cursor=cursor).prime(ids)
+        except Exception:
+            return _FallbackSource().prime(ids)
     _, model = get_model()
     if model is not None:
         try:
@@ -1579,6 +1780,13 @@ class _Frontier:
             return state
         return None
 
+    def restore(self, state):
+        """Put back a state pop_best removed (the locality window's
+        unchosen candidates, spec section 19): the state re-enters the
+        pool exactly as it left it, under a fresh heap entry."""
+        self.states[state.key()] = state
+        self._push(state)
+
 
 def _choose_token(source, kinds, excluded, cfg):
     """One mass-adaptive token choice for a sim (spec 3.3).
@@ -1716,7 +1924,7 @@ def _run_sim(state, morse, cfg):
     # Advancing is lazy -- done at the top of the loop, only when another
     # choice is actually needed -- so a sim that ends on a token never
     # pays for a model pass past its own end.
-    source = _sim_source(ids)
+    source = _sim_source(ids, cfg)
     pending_advance = None
 
     def covering(shortest):
@@ -2084,7 +2292,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     mode="terminal", letters="jqz",
                     progress_every=25, progress=True,
                     settle_advance=4, ratchet_window=8,
-                    guide_after=3, guide_words=3):
+                    guide_after=3, guide_words=3, cursor=True):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -2159,6 +2367,16 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     tail. The generator is never steered; passability is the
     decoder's judgement, declared on the extractor.
 
+    Section 19 keeps ONE KV cache for the whole run, as a cursor over
+    the state tree (see _Cursor): priming a sim MOVES the shared cache
+    to the state's ids instead of building a private one from token
+    zero, and at pop time a bounded LOCALITY WINDOW bends best-first
+    among near-equals -- of the window's best states, the one closest
+    to the cursor's current position is simmed, the rest go back.
+    Scoring, deposits, merging, rent and the one-shot steps are
+    untouched; --no-cursor restores the per-sim private caches and
+    strict best-first exactly.
+
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "second", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -2185,7 +2403,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                         settle_advance=settle_advance,
                         ratchet_window=ratchet_window,
                         guide_after=guide_after, guide_words=guide_words,
-                        mode=mode, letters=letters)
+                        mode=mode, letters=letters, cursor=cursor)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
     cfg.extractor = extractor if extractor is not None else (
@@ -2243,6 +2461,52 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if cfg.ratchet_window > 0:
             frontier.prune_below(best_offset - cfg.ratchet_window)
 
+    def pop_state():
+        # The locality window (spec section 19): with the cursor
+        # enabled and positioned, pop up to cfg.locality_window best
+        # states and sim the one whose ids share the longest common
+        # prefix with the cursor's current position -- the state the
+        # shared cache can reach with the least model work. Ties keep
+        # the best-scored (it popped first). The unchosen go straight
+        # back. Until the cursor has a position (the first sim, or a
+        # run with no cacheable model) and whenever it is disabled,
+        # this is exactly the strict best-first pop it replaces.
+        cur = cfg.cursor_state
+        if cur is None or not cur.ids or cfg.locality_window <= 1:
+            return frontier.pop_best()
+        batch = []
+        for _ in range(cfg.locality_window):
+            st = frontier.pop_best()
+            if st is None:
+                break
+            batch.append(st)
+        if not batch:
+            return None
+        best_i, best_common = 0, -1
+        for i, st in enumerate(batch):
+            c = _common_prefix_len(st.ids, cur.ids)
+            if c > best_common:
+                best_i, best_common = i, c
+        for i, st in enumerate(batch):
+            if i != best_i:
+                frontier.restore(st)
+        return batch[best_i]
+
+    def cursor_report():
+        # The section 19 accounting, printed once at the end of the
+        # search and only when the cursor actually served a move: what
+        # the moves cost, against what priming every sim from scratch
+        # would have forwarded.
+        cur = cfg.cursor_state
+        if cur is not None and cur.used:
+            print(f"[frontier] cursor: {cur.moves} moves, "
+                  f"{cur.exact_hits} exact hits, "
+                  f"{cur.tokens_forwarded} tokens forwarded, "
+                  f"{cur.tokens_cropped} tokens cropped, "
+                  f"{cur.reprimes} full re-primes "
+                  f"(naive priming would have forwarded "
+                  f"{cur.naive_tokens} tokens)", flush=True)
+
     def deposit_twin(state):
         # The clean-boundary twin (spec section 13): a settled or open
         # state carrying a lettered pending fragment also deposits the
@@ -2258,7 +2522,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     track(frontier.deposit(_FrontierState(list(start), len(start))),
           announce=False)
     for _ in range(max_sims):
-        state = frontier.pop_best()
+        state = pop_state()
         if state is None:
             break
         sims_run += 1
@@ -2277,6 +2541,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             found = _finisher_attempt(state, morse, cfg)
             if found is not None:
                 f_ids, f_logp = found
+                cursor_report()
                 return (tok.decode(f_ids), tok.decode(f_ids[len(start):]),
                         f_logp, True)
             marked = _FrontierState(
@@ -2348,6 +2613,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                 continue
         result = _run_sim(state, morse, cfg)
         if result.kind == "complete":
+            cursor_report()
             return (tok.decode(result.ids), tok.decode(result.ids[len(start):]),
                     result.logp, True)
         if result.kind == "noop":
@@ -2400,6 +2666,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     print(f"[frontier] INFEASIBLE after {sims_run} sims: max offset {max_off} "
           f"of {len(morse)} (symbol {sym!r}), escape mass there {mass}, "
           f"frontier holds {len(frontier)} states")
+    cursor_report()
     return tok.decode(list(start)), "", 0.0, False
 
 
@@ -2436,7 +2703,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
          mode="terminal", letters="jqz", progress_every=25, progress=True,
-         settle_advance=4, ratchet_window=8, guide_after=3, guide_words=3):
+         settle_advance=4, ratchet_window=8, guide_after=3, guide_words=3,
+         cursor=True):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -2485,7 +2753,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             stall_tokens=stall_tokens, mode=mode, letters=letters,
             progress_every=progress_every, progress=progress,
             settle_advance=settle_advance, ratchet_window=ratchet_window,
-            guide_after=guide_after, guide_words=guide_words)
+            guide_after=guide_after, guide_words=guide_words,
+            cursor=cursor)
     return norm, morse, text, cover, logp, ok
 
 
@@ -2521,6 +2790,7 @@ def main(argv=None):
     p.add_argument("--guide-words", type=int, default=3, help="frontier: how many candidate words a guided step deposits")
     p.add_argument("--progress-every", type=int, default=25, help="frontier: print a heartbeat status line (sims, elapsed, max offset, best cover so far) every N sims; 0 disables heartbeats, new-best lines still print")
     p.add_argument("--no-progress", action="store_true", help="frontier: disable all live progress lines (new-best and heartbeat)")
+    p.add_argument("--no-cursor", action="store_true", help="frontier: disable the shared KV-cache cursor (spec section 19): every sim primes a private cache from scratch and pops are strict best-first")
     p.add_argument("--mode", choices=("terminal", "second", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); second = one symbol per word (its second letter; shorter words are filler); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
     p.add_argument("--letters", type=_validate_letters, default="jqz", help="letters mode: the 3 distinct marker letters for dot, dash, gap, in that order (default: jqz)")
     args = p.parse_args(argv)
@@ -2568,7 +2838,8 @@ def main(argv=None):
             progress=not args.no_progress,
             settle_advance=args.settle_advance,
             ratchet_window=args.ratchet_window,
-            guide_after=args.guide_after, guide_words=args.guide_words)
+            guide_after=args.guide_after, guide_words=args.guide_words,
+            cursor=not args.no_cursor)
         rc = max(rc, report(text, cover, logp, morse, norm, ok,
                             mode=args.mode, letters=args.letters,
                             search=args.search))
