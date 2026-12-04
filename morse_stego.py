@@ -114,12 +114,13 @@ _WORDS = None
 def _load_words():
     """Wordlist for the completion gate, from words.txt beside this file.
 
-    words.txt is the distinct word types of the Brown corpus (lowercased, proper
-    nouns / acronyms / abbreviations dropped, common contractions added), so a
-    word is in it because it occurred in edited English prose. It is
-    replaceable: swap in SCOWL, wordfreq's top-N, or any other list of the same
-    one-word-per-line shape. If the file is absent the gate falls back to the
-    shape check alone (still kills I' and as_______, but lets th/re/st through).
+    words.txt is wordfreq's top ~50k English words by modern frequency
+    (49,247 after filtering out fragments like th/ing/pre/st that are not
+    standalone words; lowercased), so a word is in it because it is common
+    in present-day English. It is replaceable: swap in SCOWL, the Brown
+    corpus types, or any other list of the same one-word-per-line shape.
+    If the file is absent the gate falls back to the shape check alone
+    (still kills I' and as_______, but lets th/re/st through).
     """
     global _WORDS
     if _WORDS is None:
@@ -423,8 +424,47 @@ class _MorseExtractor:
     5d): the sim never feeds words itself, it hands whole strings to the
     scorer, which is where feed() is called."""
 
+    # Padding symbols (spec section 16): the codec's don't-care set --
+    # symbols that may appear after the message without changing its
+    # meaning. For morse that is {gap}: a gap only separates, it never
+    # starts a letter, so a tail of gaps decodes to nothing but breaks.
+    # The declaration lives HERE, on the codec, because don't-care is a
+    # property of the decoder; the search asks the extractor for it and
+    # never hardcodes the gap symbol itself.
+    padding_symbols = frozenset({" "})
+
     def feed(self, word):
         return wordtomorse(word)
+
+
+class _LettersExtractor:
+    """The letters instance of the extractor interface (spec 5e).
+
+    Where the morse instance is word-based, this one is character-based:
+    feed_char(ch) returns the symbol a single character yields -- the
+    marker letters (cfg.letters, dot/dash/gap order) map to their
+    symbols, everything else is filler (None) -- and chain(text) is the
+    decoding scan over a whole string. The function-level machinery
+    (_letter_score / letters_chain) predates this class; the class wraps
+    it so the letters codec, too, presents the extractor interface --
+    in particular the padding declaration.
+
+    Padding symbols (spec section 16): the EMPTY set. A letters cover
+    ends at the completing prefix, so it has no tail at all; and no
+    marker is a don't-care symbol -- any marker past the message would
+    be extra data. A codec with no padding symbols simply requires
+    symbol-free tails."""
+
+    padding_symbols = frozenset()
+
+    def __init__(self, letters="jqz"):
+        self.letters = letters
+
+    def feed_char(self, ch):
+        return letters_chain(ch, self.letters) or None
+
+    def chain(self, text):
+        return letters_chain(text, self.letters)
 
 
 _EXTRACTOR = _MorseExtractor()
@@ -712,30 +752,39 @@ def _cover_symbols(text, extractor):
 
 
 def _verify_cover_prefix(text, morse, cfg):
-    """Prefix verification (spec section 14): True iff the first
-    len(morse) symbols of `text`'s decoded symbol stream equal the
-    chain.
+    """Cover verification (spec sections 14-16): True iff `text`'s
+    decoded symbol stream is the chain, followed by nothing but
+    padding symbols.
 
-    DECODER CONTRACT: the decoder reads exactly len(chain) symbols
-    from a cover and ignores the rest -- symbols past the chain are
-    trailing noise, legitimate cover text the message does not use.
-    That decouples the end of the text from the end of the message: a
-    cover completes when its text ends with a sentence-ender sometime
-    after the completing word, whatever lettered words intervene.
-    cover_to_morse itself is unchanged; the prefix comparison lives
-    here, in the frontier's verifier. (Letters mode keeps its own
-    exact check where its sims complete: a letters cover ends AT the
-    completing prefix, so it has no trailing symbols to ignore.)
+    DECODER CONTRACT: the decoder reads the chain's symbols as the
+    message; after them, only PADDING symbols may follow -- the
+    don't-care set the codec declares on its extractor (spec section
+    16: for morse, {gap}, since a gap only separates and never starts
+    a letter; another codec might declare an idle symbol, or none).
+    Don't-care is a property of the decoder, so the declaration lives
+    on the extractor and this verifier asks it -- the search itself
+    stays alphabet-agnostic. A stream ending exactly at the chain
+    passes trivially. The prize for the strict tail: an accepted
+    cover's WHOLE-stream decode is exactly the plaintext plus
+    trailing breaks, so the artefact no longer depends on the reader
+    using a prefix decoder. cover_to_morse itself is unchanged; the
+    comparison lives here, in the frontier's verifier. (Letters mode
+    keeps its own exact check where its sims complete: a letters
+    cover ends AT the completing prefix, and its extractor declares
+    an empty padding set, consistently.)
 
-    No next-symbol boundary rule is needed on top of the prefix
-    equality (spec section 15): the terminal chain itself ends with a
-    closing word break (see _with_closing_break), so the message's
-    final letter is closed INSIDE the chain and symbols past it start
-    a fresh letter. A "next symbol must be a gap" rule here would be
-    wrong -- it would reject valid covers whose noise follows the
-    closing break."""
+    The closing word break inside the chain (spec section 15) is
+    what closes the message's final letter; the padding condition
+    here is a separate, stronger requirement on the WHOLE tail --
+    not merely a boundary rule on the next symbol, which section 15
+    rejected as the wrong shape when the tail was still free. Under
+    section 16 the tail is not free: symbol-bearing noise past the
+    break, however harmless to a prefix reader, fails verification."""
     symbols = _cover_symbols(text, cfg.extractor)
-    return symbols[:len(morse)] == list(morse)
+    if symbols[:len(morse)] != list(morse):
+        return False
+    padding = getattr(cfg.extractor, "padding_symbols", frozenset())
+    return all(sym in padding for sym in symbols[len(morse):])
 
 def _validate_letters(letters):
     """Validate --letters: exactly 3 distinct alphabetic characters, in
@@ -1550,16 +1599,18 @@ def _run_sim(state, morse, cfg):
         if cfg.mode == "terminal" and best_progress == m \
                 and text.rstrip() and text.rstrip()[-1] in ENDERS \
                 and _verify_cover_prefix(text, morse, cfg):
-            # Trailing-noise completion (spec section 14): the chain
-            # was fully earned at some prefix of this sim and the text
-            # has now ended with a sentence-ender; whatever lettered
-            # words intervened between the completing word and the
-            # ender are trailing noise, which the decoder contract
-            # ignores. The cover is the FULL text, and it is returned
-            # only because the prefix verification -- the frontier's
-            # own verifier, not the scorer -- confirmed it. If that
-            # verification somehow fails, do not complete: fall
-            # through to the ordinary outcome handling below.
+            # Trailing-noise completion (spec sections 14/16): the
+            # chain was fully earned at some prefix of this sim and
+            # the text has now ended with a sentence-ender; whatever
+            # lettered words intervened between the completing word
+            # and the ender are trailing noise, passable only if they
+            # decode to padding symbols past the chain -- which is
+            # exactly what the prefix verification -- the frontier's
+            # own verifier, not the scorer -- has just confirmed.
+            # The cover is the FULL text. If that verification fails
+            # (a dirty tail: a dot or dash past the chain), do not
+            # complete: fall through to the ordinary outcome handling
+            # below.
             return _SimResult("complete", ids=ids, logp=logp)
         if longest < len(text):
             if cfg.mode == "terminal" and best_progress == m:
@@ -1567,10 +1618,11 @@ def _run_sim(state, morse, cfg):
                 # extra carrier after the completing word is trailing
                 # noise (spec section 14), not a failure. Keep running
                 # -- the sim can still land the ender that completes
-                # it -- with the early-stop and stall terminations
-                # below disarmed for the same reason: from here the
-                # sim's only remaining job is the ender, and the token
-                # budget still bounds it.
+                # it (the verifier will judge the tail's cleanliness
+                # there, spec section 16) -- with the early-stop and
+                # stall terminations below disarmed for the same
+                # reason: from here the sim's only remaining job is
+                # the ender, and the token budget still bounds it.
                 pass
             else:
                 return _SimResult("failed", state=salvage(shortest, "same"),
@@ -1844,14 +1896,21 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     Section 14 mechanisms: completion is PREFIX-WISE (terminal mode):
     a sim whose text earned the whole chain at some prefix and later
     ends with a sentence-ender completes with its FULL text, trailing
-    noise and all, once the text passes _verify_cover_prefix -- the
-    decoder reads exactly len(chain) symbols and ignores the rest.
-    And a state popped at one symbol left is FINISHED deliberately,
-    once: _finisher_attempt assembles ranked final-word + ender
-    candidates and returns the first that prefix-verifies, no sim
-    run; if none verifies, the state is re-deposited marked finished
-    and a normal sim proceeds for that pop. A finisher attempt counts
-    as one sim for the budget and the heartbeats.
+    noise and all, once the text passes _verify_cover_prefix. And a
+    state popped at one symbol left is FINISHED deliberately, once:
+    _finisher_attempt assembles ranked final-word + ender candidates
+    and returns the first that prefix-verifies, no sim run; if none
+    verifies, the state is re-deposited marked finished and a normal
+    sim proceeds for that pop. A finisher attempt counts as one sim
+    for the budget and the heartbeats.
+
+    Section 16 tightens the verifier's tail: past the chain, only the
+    codec's declared PADDING symbols may follow (for morse, gaps), so
+    a sim whose tail carries a dot or dash does not complete at its
+    ender -- it falls through to ordinary outcome handling, and the
+    states that banked the full chain can be re-simmed for a fresh
+    tail. The generator is never steered; passability is the
+    decoder's judgement, declared on the extractor.
 
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
@@ -2272,15 +2331,17 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
     decoder: cover_to_morse (terminal letters of words) in terminal mode,
     the marker-letter scan in letters mode.
 
-    Terminal covers are judged by the spec section 14/15 contract, the
-    same one the frontier's verifier uses: the cover's decoded symbol
-    stream must have the (extended) chain as a prefix -- symbols past
-    the chain are trailing noise and are ignored -- and the decoded
-    text is produced by decoding exactly the first len(chain) symbols,
-    so it is the message-length decode, not the whole-text decode (the
-    full recovered stream is still printed above it as "reversed
-    morse", noise and all). DFS covers take the same path: their chain
-    now carries the closing break too, and an exact cover trivially
+    Terminal covers are judged by the spec sections 14-16 contract,
+    the same one the frontier's verifier uses: the cover's decoded
+    symbol stream must have the (extended) chain as a prefix AND
+    carry only the codec's padding symbols past it (section 16, so
+    report and verifier agree -- a dirty tail fails here exactly as
+    it fails _verify_cover_prefix), and the decoded text is produced
+    by decoding exactly the first len(chain) symbols, so it is the
+    message-length decode, not the whole-text decode (the full
+    recovered stream is still printed above it as "reversed morse",
+    noise and all). DFS covers take the same path: their chain now
+    carries the closing break too, and an exact cover trivially
     satisfies the prefix rule. Letters mode keeps its exact checks --
     its covers end at the completing prefix and carry no noise."""
     if not ok:
@@ -2309,8 +2370,14 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
         # extended chain, and the message-length decode. The chain
         # ends with the closing word break, so the truncated decode
         # may carry the break as a trailing space; tolerate it.
+        # Spec section 16: the tail condition too -- past the chain
+        # only the codec's declared padding symbols may follow (the
+        # declaration is the extractor's; report asks it, exactly as
+        # the frontier's verifier does, so the two agree).
         decoded = morse_to_text(recovered_morse[:len(morse)])
-        morse_ok = recovered_morse[:len(morse)] == morse
+        padding = _MorseExtractor.padding_symbols
+        morse_ok = recovered_morse[:len(morse)] == morse \
+            and all(c in padding for c in recovered_morse[len(morse):])
         text_ok = decoded == norm or decoded.strip() == norm
     print(f"\nreversed morse : {recovered_morse!r}")
     print(f"decoded text   : {decoded!r}")
