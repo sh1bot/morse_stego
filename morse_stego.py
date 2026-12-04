@@ -725,10 +725,17 @@ def _verify_cover_prefix(text, morse, cfg):
     cover_to_morse itself is unchanged; the prefix comparison lives
     here, in the frontier's verifier. (Letters mode keeps its own
     exact check where its sims complete: a letters cover ends AT the
-    completing prefix, so it has no trailing symbols to ignore.)"""
+    completing prefix, so it has no trailing symbols to ignore.)
+
+    No next-symbol boundary rule is needed on top of the prefix
+    equality (spec section 15): the terminal chain itself ends with a
+    closing word break (see _with_closing_break), so the message's
+    final letter is closed INSIDE the chain and symbols past it start
+    a fresh letter. A "next symbol must be a gap" rule here would be
+    wrong -- it would reject valid covers whose noise follows the
+    closing break."""
     symbols = _cover_symbols(text, cfg.extractor)
     return symbols[:len(morse)] == list(morse)
-
 
 def _validate_letters(letters):
     """Validate --letters: exactly 3 distinct alphabetic characters, in
@@ -2092,6 +2099,30 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
 # CLI.
 # --------------------------------------------------------------------------- #
 
+def _with_closing_break(morse):
+    """Append the closing word break to a terminal-mode chain (spec
+    section 15): the codec's word gap -- three gap symbols, the "   "
+    separator text_to_morse puts between plaintext words -- is
+    appended if the chain does not already end with one.
+
+    The message thereby closes itself. A morse letter is not closed
+    until a gap follows it, so without the break, trailing-noise words
+    carrying symbols could merge into the final letter and corrupt it
+    (a real cover came back 'SECRET MESSAGR...' for 'SECRET MESSAGE'
+    this way: the final '.' plus a noise '-' and '.' regrouped as R).
+    With the break inside the chain it is an ordinary target: sims
+    earn it with gap-class words (the commonest class), the finisher's
+    one-symbol-left state is a gap state, and progress / INFEASIBLE
+    accounting include it. Symbols after the break start a fresh
+    letter, so the section 14 prefix verifier stays plain
+    symbol-prefix equality. Letters mode is excluded: its chain
+    symbols are letters in the text, not word classes, and its covers
+    already end at the completing prefix."""
+    if morse and not morse.endswith("   "):
+        return morse + "   "
+    return morse
+
+
 def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
@@ -2120,9 +2151,13 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     semantics.
 
     Returns (normalized_secret, morse, text, cover, logprob, ok), where `text` is
-    the full sentence and `cover` is the generated continuation to reverse."""
+    the full sentence and `cover` is the generated continuation to reverse.
+    In terminal mode the returned `morse` is the extended chain, closing
+    word break included (spec section 15)."""
     norm = normalize(secret)
     morse = text_to_morse(norm)              # 3-space word sep -> only . - and spaces
+    if mode == "terminal":
+        morse = _with_closing_break(morse)   # spec 15: the message closes itself
     if not morse:
         return norm, morse, prompt, "", 0.0, False
     if mode == "letters" and search == "dfs":
@@ -2188,6 +2223,10 @@ def main(argv=None):
 
     norm = normalize(args.text)
     morse = text_to_morse(norm)
+    if args.mode == "terminal":
+        # Spec section 15: print (and report against) the extended
+        # chain hide() will actually target, closing break included.
+        morse = _with_closing_break(morse)
     print(f"input       : {args.text!r}")
     print(f"normalized  : {norm!r}")
     print(f"morse       : {morse!r}")
@@ -2231,7 +2270,19 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
     """Print one cover and its round trip; return 0 (pass), 1 (infeasible),
     or 2 (round-trip mismatch). Verification uses the active mode's
     decoder: cover_to_morse (terminal letters of words) in terminal mode,
-    the marker-letter scan in letters mode."""
+    the marker-letter scan in letters mode.
+
+    Terminal covers are judged by the spec section 14/15 contract, the
+    same one the frontier's verifier uses: the cover's decoded symbol
+    stream must have the (extended) chain as a prefix -- symbols past
+    the chain are trailing noise and are ignored -- and the decoded
+    text is produced by decoding exactly the first len(chain) symbols,
+    so it is the message-length decode, not the whole-text decode (the
+    full recovered stream is still printed above it as "reversed
+    morse", noise and all). DFS covers take the same path: their chain
+    now carries the closing break too, and an exact cover trivially
+    satisfies the prefix rule. Letters mode keeps its exact checks --
+    its covers end at the completing prefix and carry no noise."""
     if not ok:
         print("\nINFEASIBLE: could not spell that message with this model/prompt.")
         if search == "frontier":
@@ -2249,14 +2300,21 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
 
     if mode == "letters":
         recovered_morse = letters_chain(cover, letters)   # marker scan -> morse
+        decoded = morse_to_text(recovered_morse)    # morse -> text
+        morse_ok = recovered_morse == morse
+        text_ok = decoded == norm
     else:
         recovered_morse = cover_to_morse(cover)     # OUTPUT words -> morse (drops ender)
-    decoded = morse_to_text(recovered_morse)    # morse -> text
+        # Spec sections 14/15: prefix verification against the
+        # extended chain, and the message-length decode. The chain
+        # ends with the closing word break, so the truncated decode
+        # may carry the break as a trailing space; tolerate it.
+        decoded = morse_to_text(recovered_morse[:len(morse)])
+        morse_ok = recovered_morse[:len(morse)] == morse
+        text_ok = decoded == norm or decoded.strip() == norm
     print(f"\nreversed morse : {recovered_morse!r}")
     print(f"decoded text   : {decoded!r}")
 
-    morse_ok = recovered_morse == morse
-    text_ok = decoded == norm
     print(f"\nmorse round-trips : {morse_ok}")
     print(f"text round-trips  : {text_ok}")
     if morse_ok and text_ok:
