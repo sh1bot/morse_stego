@@ -56,7 +56,8 @@ import time
 from functools import lru_cache
 
 from morse_codec import (ENDERS, cover_to_morse, message_words, morse_to_text,
-                         normalize, text_to_morse, wordtomorse)
+                         normalize, terminal_automaton, text_to_morse,
+                         wordtomorse)
 
 # --------------------------------------------------------------------------- #
 # The pure, torch-free morse codec lives in morse_codec (imported above) so the
@@ -92,22 +93,29 @@ def _classify(text):
 # --------------------------------------------------------------------------- #
 # Word completion gate -- a candidate is only a *word* if it is one.
 #
-# _classify() above accepts any non-space run as word content, and wordtomorse()
-# reads only the terminal letter, so without this gate a token sequence is a
-# "complete word" the moment its terminal letter matches the slot. That admits
-# amputated contractions (" I" + "'" -> "I'", whose terminal letter 'i' makes
-# it a dash word even though it is no word at all), fill-in-the-blank runs
-# (" as" + "_______"), and BPE fragments that are never standalone words
-# (" th", " re", " st"). The gate runs only at
-# acceptance: a matching-but-unfinished string stays on the heap and may still
-# grow into a real word (" I'" -> "I'd", "I'm"), so contractions remain usable
-# as interiors. Only the acceptance decision changes.
+# _classify() above accepts any non-space run as word content, and the
+# codec reads a word's class off its letters, so without this gate a
+# token sequence is a "complete word" the moment its class matches the
+# slot. That admits amputated contractions (" I" + "'" -> "I'", even
+# though it is no word at all), fill-in-the-blank runs (" as" +
+# "_______"), and BPE fragments that are never standalone words
+# (" th", " re", " st"). The gate runs only at acceptance: a
+# matching-but-unfinished string stays on the heap and may still grow
+# into a real word (" I'" -> "I'd", "I'm"), so contractions remain
+# usable as interiors. Only the acceptance decision changes.
+#
+# Since spec section 17 the gate IS the codec's automaton: a word
+# passes iff the automaton assigns it a class -- it settles on the
+# walk, or ends at an accepting node. Pure list membership is no
+# longer the test (an unlisted extension of a settled prefix passes,
+# carrying the settled class; the decoder reads it the same way, the
+# automaton being the one definition both sides share). If the
+# wordlist is absent the automaton is unavailable and the codec
+# falls back to the bare terminal-letter rule, under which every
+# lettered word carries a class -- the gate then keeps only its
+# "carries nothing" exclusions (no-letter words).
 # --------------------------------------------------------------------------- #
 
-# Letters, with at most one internal apostrophe group (I'm, don't, o'clock)
-# and one trailing comma (the deliberate "word"+"," fusion). A trailing
-# apostrophe, hyphen or underscore never matches: those are openers, not ends.
-_WORD_RE = re.compile(r"^[A-Za-z]+('[A-Za-z]+)?,?$")
 _WORDS = None
 
 
@@ -119,8 +127,10 @@ def _load_words():
     standalone words; lowercased), so a word is in it because it is common
     in present-day English. It is replaceable: swap in SCOWL, the Brown
     corpus types, or any other list of the same one-word-per-line shape.
-    If the file is absent the gate falls back to the shape check alone
-    (still kills I' and as_______, but lets th/re/st through).
+    This set is the lexicon the codecs' automata are built over (spec
+    section 17): the terminal automaton's in morse_codec, the
+    second-letter mode's front automaton below. If the file is absent
+    the set is empty and the codecs fall back as described above.
     """
     global _WORDS
     if _WORDS is None:
@@ -134,15 +144,25 @@ def _load_words():
     return _WORDS
 
 
-def _is_complete_word(word):
-    """True if `word` may be emitted as a finished cover word."""
-    if not _WORD_RE.match(word):
-        return False
-    words = _load_words()
-    if not words:                              # no wordlist: shape gate only
-        return True
-    core = word[:-1] if word.endswith(",") else word
-    return core.lower() in words
+def _word_class(word, extractor=None):
+    """The symbol `word` carries under `extractor`'s codec: a class
+    (".", "-" or " "), None if it carries nothing (filler, or a NO-OP
+    outcome), or the failure marker "?" if it is not a carrier.
+    Extractors with a classify method (both built-in word codecs)
+    answer directly; anything else falls back to the terminal codec."""
+    if extractor is not None:
+        classify = getattr(extractor, "classify", None)
+        if classify is not None:
+            return classify(word)
+    return wordtomorse(word)
+
+
+def _is_complete_word(word, extractor=None):
+    """True if `word` may be emitted as a finished cover word: the
+    active codec's automaton assigns it a class (spec section 17) --
+    the word settles on the walk, or ends at an accepting node.
+    `extractor` selects the codec; the terminal codec is the default."""
+    return _word_class(word, extractor) in (".", "-", " ")
 
 
 # --------------------------------------------------------------------------- #
@@ -261,12 +281,15 @@ def _next_logprobs(ids):
 # --------------------------------------------------------------------------- #
 
 def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
-                    temperature, max_passes):
+                    temperature, max_passes, gate=None):
     """Ranked candidate *words* for the next position: each (added_ids, logp, word).
 
     A candidate is a word-start token plus up to cap-1 continuation tokens whose
     assembled form `matches` the position (its morse symbol, or a sentence-ender
-    when `ender`) AND passes _is_complete_word(). Words of every length are
+    when `ender`) AND passes the completion gate (`gate`, default
+    _is_complete_word() under the terminal codec; the frontier's guided and
+    finisher steps pass the active codec's gate, so second-letter mode
+    candidates are judged by its automaton). Words of every length are
     gathered into ONE list and ranked by cumulative logprob, so a natural fusion
     ("outside"+"," -- the comma is decoration under the terminal-letter
     definition; the fused form spells the same dot) can outrank a single word,
@@ -276,6 +299,8 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
     stays on the heap to grow into a real word instead. We deepen (extend the
     best not-yet-matching openings) up to `max_passes` forward passes, so a
     common position costs a single pass but fusions still get a fair hearing."""
+    if gate is None:
+        gate = _is_complete_word
     found = []
     heap = [(0.0, 0, [], "")]                # (-logp, tiebreak, added_ids, word)
     tie = passes = 0
@@ -301,7 +326,7 @@ def word_candidates(ids, matches, ender, cap, top_k, floor, banned, rng,
                 nword = word + core
             nlogp = logp + v
             if matches(nword):
-                if ender or _is_complete_word(nword):
+                if ender or gate(nword):
                     found.append((added + [i], nlogp, nword))
                 elif ntok + 1 < cap:
                     # Matches the symbol but is not a finished word (" I'" for a
@@ -403,22 +428,30 @@ def word_search(prompt, morse, cap=1, top_k=200, floor=-18.0, budget=50_000,
 # - The search is codec-agnostic (spec 5b): it consumes a symbol chain and
 #   an extractor -- feed(word) -> symbol | None, where None means the word
 #   is filler (legitimate cover text carrying no symbol, earning no
-#   progress and never counted in the offset). Only the morse /
-#   terminal-letter instance is implemented, in _MorseExtractor below; the
-#   search's inner logic goes through that interface, never to wordtomorse
-#   directly.
+#   progress and never counted in the offset). The morse instances
+#   are _MorseExtractor (terminal letters) and _SecondExtractor
+#   (second letters, spec section 18) below, plus the character-based
+#   letters instance; the search's inner logic goes through that
+#   interface, never to wordtomorse directly.
 # --------------------------------------------------------------------------- #
 
 
 class _MorseExtractor:
     """The morse instance of the extractor interface (spec 5b/5c).
 
-    feed(word) returns the symbol the word yields under the terminal-letter
-    definition -- the class of its last alphabetic character, punctuation
-    disregarded -- or None if the word contains no letters at all (filler).
-    This instance is memoryless; the interface is stateful in general (a
-    running-hash scheme, say, would carry state between feed() calls), so
-    feed() is only ever called in cover order, once per completed word.
+    feed(word) returns the symbol the word yields under the terminal
+    codec -- since spec section 17, the annotated automaton's verdict
+    (see morse_codec._WordAutomaton): the class of its terminal letter
+    for a listed word, the settled class for a word whose prefix
+    settles, or None if the word carries nothing (no letters at all --
+    filler -- or a NO-OP outcome). A word that is not a carrier yields
+    the failure marker "?", which the scorer treats as a failed word.
+    classify() is the same judgement without the transducer framing,
+    and `automaton` exposes the shared automaton itself to the
+    search's fragment queries. This instance is memoryless; the
+    interface is stateful in general (a running-hash scheme, say,
+    would carry state between feed() calls), so feed() is only ever
+    called in cover order, once per completed word.
 
     The sim-facing surface built on this interface is _string_score (spec
     5d): the sim never feeds words itself, it hands whole strings to the
@@ -432,6 +465,13 @@ class _MorseExtractor:
     # property of the decoder; the search asks the extractor for it and
     # never hardcodes the gap symbol itself.
     padding_symbols = frozenset({" "})
+
+    @property
+    def automaton(self):
+        return terminal_automaton()
+
+    def classify(self, word):
+        return wordtomorse(word)
 
     def feed(self, word):
         return wordtomorse(word)
@@ -465,6 +505,146 @@ class _LettersExtractor:
 
     def chain(self, text):
         return letters_chain(text, self.letters)
+
+
+# The second-letter mode's letter classes (spec section 18), chosen
+# from the measured distribution of second letters in ordinary text
+# (Brown corpus, token-weighted) so the class shares roughly match
+# symbol demand: dot ~38.5% / gap ~36.2% / dash ~25.2% -- within half
+# a point of the terminal codec's shares, so _CLASS_SHARE prices both
+# word modes.
+_SECOND_DOT = frozenset("cdgknoruvyz")
+_SECOND_GAP = frozenset("abfhlmqsx")
+
+
+def _second_letter_class(ch):
+    """The section 18 class of a letter in second position."""
+    if ch in _SECOND_DOT:
+        return "."
+    if ch in _SECOND_GAP:
+        return " "
+    return "-"
+
+
+class _FrontAutomaton:
+    """The front construction of spec sections 17-18: the wordlist
+    keyed on a word's first two letters.
+
+    A node at depth 2 is settled BY FIAT, with the second letter's
+    class as its settled outcome -- the class is a function of the
+    second letter alone, so every completion of a live pair agrees by
+    construction. Depth-1 nodes are never settled, whatever their
+    outcome set: a word ENDING at depth 1 is too short to carry, not
+    a carrier of whatever class its continuations would agree on.
+    Settledness is the explicit flag, not a property of the set's
+    size -- the case spec section 17 added the flag for. Deeper
+    letters are all-pass. Only the live (first, second) pairs and
+    each first letter's reachable classes are stored: the annotation
+    the search needs, without a full trie. The production mapping
+    never produces a settled NO-OP here (every letter is in one of
+    the three classes); the annotation protocol still carries the
+    outcome as a separate value so it could.
+
+    classify/annotation follow the same protocol as
+    morse_codec._WordAutomaton, with the front codec's filler rule:
+    fewer than two letters is filler (None), never failure -- a short
+    word is a skip, like punctuation. A word whose first two letters
+    are not a live pair fails as a carrier ("?"); non-letter junk in
+    the word fails it too. One trailing comma is disregarded, as in
+    the terminal codec."""
+
+    def __init__(self, words):
+        pairs = {}
+        first = {}
+        for word in words:
+            letters = [c for c in word if c.isalpha()]
+            if len(letters) < 2:
+                continue
+            cls = _second_letter_class(letters[1])
+            pairs[(letters[0], letters[1])] = cls
+            first.setdefault(letters[0], set()).add(cls)
+        self._pairs = pairs
+        self._first = {k: frozenset(v) for k, v in first.items()}
+        all_classes = set()
+        for v in first.values():
+            all_classes |= v
+        self._root = frozenset(all_classes)
+
+    def classify(self, word):
+        """The class of `word`'s second letter; None for filler
+        (fewer than two letters, or no letters at all); "?" for a
+        word whose first two letters leave the graph."""
+        if not any(c.isalpha() for c in word):
+            return None
+        w = word[:-1] if word.endswith(",") else word
+        if not all(c.isalpha() or c == "'" for c in w):
+            return "?"
+        letters = [c for c in w.lower() if c.isalpha()]
+        if len(letters) < 2:
+            return None
+        cls = self._pairs.get((letters[0], letters[1]))
+        return cls if cls is not None else "?"
+
+    def annotation(self, frag):
+        """(outcome set, settled, settled outcome) for a fragment --
+        the same protocol as _WordAutomaton.annotation. A fragment
+        with two or more letters is already settled (its outcome is
+        its second letter's class) or dead (empty set, not settled);
+        a one-letter fragment is open with its first letter's
+        reachable classes."""
+        if frag.endswith(","):
+            cls = self.classify(frag)
+            if cls in (".", "-", " "):
+                return frozenset({cls}), True, cls
+            return frozenset(), False, None
+        if not all(c.isalpha() or c == "'" for c in frag):
+            return frozenset(), False, None
+        letters = [c for c in frag.lower() if c.isalpha()]
+        if len(letters) >= 2:
+            cls = self._pairs.get((letters[0], letters[1]))
+            if cls is None:
+                return frozenset(), False, None
+            return frozenset({cls}), True, cls
+        if len(letters) == 1:
+            return self._first.get(letters[0], frozenset()), False, None
+        return self._root, False, None
+
+
+_FRONT_AUTOMATON = None
+
+
+def _front_automaton():
+    """The second-letter mode's front automaton, built lazily over
+    the wordlist on first use."""
+    global _FRONT_AUTOMATON
+    if _FRONT_AUTOMATON is None:
+        _FRONT_AUTOMATON = _FrontAutomaton(_load_words())
+    return _FRONT_AUTOMATON
+
+
+class _SecondExtractor:
+    """The second-letter instance of the extractor interface (spec
+    section 18): a word carries the class of its SECOND letter;
+    words with fewer than two letters are filler (a skip, like
+    punctuation -- "a" and "I" are legitimate cover text earning
+    nothing); a word whose first two letters are not a live pair in
+    the wordlist fails as a carrier ("?").
+
+    Padding symbols: {gap}, as in terminal mode -- the morse chain
+    layer is unchanged, so a cover may end with whole gap words past
+    the chain's end."""
+
+    padding_symbols = frozenset({" "})
+
+    @property
+    def automaton(self):
+        return _front_automaton()
+
+    def classify(self, word):
+        return self.automaton.classify(word)
+
+    def feed(self, word):
+        return self.classify(word)
 
 
 _EXTRACTOR = _MorseExtractor()
@@ -565,56 +745,87 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.tok = None
     cfg.banned = set()
     cfg.extractor = None                  # set by frontier_search (spec 5b)
-    cfg.mode = mode                       # "terminal" (5c/5d) or "letters" (5e)
+    cfg.mode = mode                       # "terminal" / "second" (word
+                                          # modes) or "letters" (5e)
     cfg.letters = letters                 # marker letters, dot/dash/gap order
     return cfg
 
 
-@lru_cache(maxsize=None)
-def _possible_classes(frag):
-    """Carrier symbol classes a pending fragment can still complete to.
+def _automaton_for(extractor):
+    """The annotated automaton behind `extractor`'s codec (spec
+    section 17), or None when the wordlist is unavailable. Extractors
+    without an automaton fall back to the terminal codec's -- the
+    pre-section-17 behaviour, when every fragment query was priced by
+    the terminal wordlist scan regardless of the active extractor."""
+    if extractor is not None:
+        auto = getattr(extractor, "automaton", None)
+        if auto is not None:
+            return auto
+    return terminal_automaton()
 
-    Approximation, deliberately checkable without model passes: a fragment
-    completes either as-is (if it already passes the gate), or into a
-    wordlist word it is a prefix of; under the terminal-letter definition
-    (spec 5c) a trailing comma changes nothing, so there is no extra
-    comma class to add. The set is {feed(w) : w a completion}, through the
-    extractor interface. A fragment with no completions at all (as_______)
-    gets the empty set. Filler is not a class here: a fragment with no
-    letters can always complete as filler instead, which the deposit
-    prune and the escape estimator treat separately."""
+
+def _fragment_annotation(frag, extractor=None):
+    """(outcome set, settled, settled outcome) for a pending fragment,
+    from the active codec's automaton (spec section 17): the outcome
+    set is the classes the fragment can still seal as; a settled
+    fragment's outcome is already decided (the settled outcome, None
+    for a settled NO-OP); a fragment that leaves the graph has an
+    empty outcome set and is not settled. Without an automaton
+    (wordlist unavailable), the fragment is priced by classification
+    alone: a classifiable fragment is its own singleton."""
+    auto = _automaton_for(extractor)
+    if auto is None:
+        cls = _word_class(frag, extractor)
+        if cls in (".", "-", " "):
+            return frozenset({cls}), True, cls
+        return frozenset(), False, None
+    return auto.annotation(frag)
+
+
+def _possible_classes(frag, extractor=None):
+    """Carrier symbol classes a pending fragment can still complete to:
+    the outcome set of the fragment's node in the active codec's
+    annotated automaton (spec section 17). A settled fragment yields
+    its singleton outcome; a fragment with no node yields the empty
+    set. Filler is not a class here: a fragment with no letters can
+    always complete as filler instead, which the deposit prune and
+    the escape estimator treat separately.
+
+    Before section 17 this scanned the wordlist per fragment (and was
+    lru_cached against the scan's cost); the walk returns the same
+    sets, with one deliberate exception: past a settled prefix the old
+    scan found no listed completions and answered the empty set,
+    where the automaton answers the settled class -- the settled
+    semantics themselves, which the decoder shares."""
     frag = frag.strip()
     if not frag:
         return frozenset((".", "-", " "))
-    classes = set()
-    if _is_complete_word(frag):
-        sym = _EXTRACTOR.feed(frag)
-        if sym is not None:
-            classes.add(sym)
-    if frag.endswith(","):
-        return frozenset(classes)         # a comma can only ever be trailing
-    lf = frag.lower()
-    for w in _load_words():
-        if w != lf and w.startswith(lf):
-            sym = _EXTRACTOR.feed(w)
-            if sym is not None:
-                classes.add(sym)
-    return frozenset(classes)
+    return _fragment_annotation(frag, extractor)[0]
 
 
 def _judge_word(word, chain, pos, extractor):
     """Judge one COMPLETED word against the chain at `pos` (spec 5d).
 
-    Returns "earn" (a carrier that passes the gate and yields chain[pos]),
-    "ok" (filler: the extractor maps it to None, so it is consistent and
-    earns nothing), or "fail" (a carrier that fails the gate, yields the
-    wrong symbol, or arrives after the chain is already complete -- an
-    extra, unaligned carrier)."""
-    sym = extractor.feed(word)
-    if sym is None:
-        return "ok"
-    if not _is_complete_word(word):
-        return "fail"
+    Returns "earn" (a carrier whose class is chain[pos]), "ok"
+    (filler: the word carries nothing, so it is consistent and earns
+    nothing), or "fail" (a word that is not a carrier under the
+    codec's automaton, yields the wrong symbol, or arrives after the
+    chain is already complete -- an extra, unaligned carrier). The
+    classification is the automaton's (spec section 17), the same one
+    the decoder applies; extractors without a classify method are
+    judged by feed() plus the completion gate, as before."""
+    if hasattr(extractor, "classify"):
+        sym = extractor.classify(word)
+        if sym is None:
+            return "ok"
+        if sym not in (".", "-", " "):
+            return "fail"
+    else:
+        sym = extractor.feed(word)
+        if sym is None:
+            return "ok"
+        if not _is_complete_word(word):
+            return "fail"
     if pos >= len(chain) or sym != chain[pos]:
         return "fail"
     return "earn"
@@ -1090,18 +1301,18 @@ def _pending_keeps_reachable(surface, pending, needed, extractor):
     if cls is not None:
         kind, core = cls
         if kind == "cont":
-            return needed in _possible_classes(pending + core)
+            return needed in _possible_classes(pending + core, extractor)
         # "start" / "ender": the fragment is judged as it stands.
-        return _is_complete_word(pending) and extractor.feed(pending) == needed
+        return _word_class(pending, extractor) == needed
     if not surface.strip() or surface[0].isspace():
         # Bare whitespace, or a word-start the classifier rejects (it
         # contains further whitespace): either way the fragment seals.
-        return _is_complete_word(pending) and extractor.feed(pending) == needed
+        return _word_class(pending, extractor) == needed
     run = re.match(r"\S+", surface).group()
     if surface[len(run):][:1].isspace():
         word = pending + run              # completed inside this token
-        return _is_complete_word(word) and extractor.feed(word) == needed
-    return needed in _possible_classes(pending + run)
+        return _word_class(word, extractor) == needed
+    return needed in _possible_classes(pending + run, extractor)
 
 
 def _escape_estimate(ids, morse, offset, pending, cfg):
@@ -1145,14 +1356,23 @@ def _escape_estimate(ids, morse, offset, pending, cfg):
     needed = morse[offset]
     mass = 0.0
     if pending and any(c.isalpha() for c in pending):
-        for v, i in live:
-            if _pending_keeps_reachable(_text(i), pending, needed,
-                                         cfg.extractor):
-                mass += math.exp(v)
+        # Section 17: a fragment settled to the needed class is
+        # certain for this symbol -- every continuation keeps it
+        # settled (all-pass), and sealing it earns the class -- so
+        # its mass is the whole live mass, no per-token walk needed.
+        _, settled, s_outcome = _fragment_annotation(pending,
+                                                     cfg.extractor)
+        if settled and s_outcome == needed:
+            mass = sum(math.exp(v) for v, i in live)
+        else:
+            for v, i in live:
+                if _pending_keeps_reachable(_text(i), pending, needed,
+                                            cfg.extractor):
+                    mass += math.exp(v)
     else:
         for v, i in live:
             m = re.search(r"\S+", _text(i))
-            if m and needed in _possible_classes(m.group()):
+            if m and needed in _possible_classes(m.group(), cfg.extractor):
                 mass += math.exp(v)
     total = math.log(max(mass, 1e-9))
     end = min(offset + cfg.lookahead, len(morse))
@@ -1204,14 +1424,29 @@ class _Frontier:
         carrying a lettered fragment (that fragment would be an extra,
         unaligned carrier), and a state whose offset is past the chain.
         A fragment with no letters is filler in progress -- it earns
-        nothing and never trips the prune."""
+        nothing and never trips the prune.
+
+        Section 17 sharpens the fragment test with the automaton's
+        settled flag: a settled fragment's outcome is already decided,
+        whatever follows it. It is pruned only when the decision is a
+        class the chain does not need here; a fragment settled to the
+        needed class is a certain earn (its outcome set is the
+        singleton, so the membership test below would keep it anyway
+        -- the flag's real work is the NO-OP case: a fragment settled
+        to carry nothing earns nothing and never fails, so truncating
+        it would throw away a live state for no gain)."""
         m = len(self.morse)
         if state.offset > m:
             return True
         if state.pending and any(c.isalpha() for c in state.pending):
             if state.offset == m:
                 return True
-            if self.morse[state.offset] not in _possible_classes(state.pending):
+            outcomes, settled, s_outcome = _fragment_annotation(
+                state.pending, self.cfg.extractor)
+            if settled:
+                return s_outcome is not None \
+                    and s_outcome != self.morse[state.offset]
+            if self.morse[state.offset] not in outcomes:
                 return True
         return False
 
@@ -1596,7 +1831,7 @@ def _run_sim(state, morse, cfg):
         longest, progress, shortest = _score_text(text, morse, 0, cfg)
         if progress > best_progress:
             best_progress = progress
-        if cfg.mode == "terminal" and best_progress == m \
+        if cfg.mode != "letters" and best_progress == m \
                 and text.rstrip() and text.rstrip()[-1] in ENDERS \
                 and _verify_cover_prefix(text, morse, cfg):
             # Trailing-noise completion (spec sections 14/16): the
@@ -1613,7 +1848,7 @@ def _run_sim(state, morse, cfg):
             # below.
             return _SimResult("complete", ids=ids, logp=logp)
         if longest < len(text):
-            if cfg.mode == "terminal" and best_progress == m:
+            if cfg.mode != "letters" and best_progress == m:
                 # This token "failed" only past the chain's end: an
                 # extra carrier after the completing word is trailing
                 # noise (spec section 14), not a failure. Keep running
@@ -1652,7 +1887,7 @@ def _run_sim(state, morse, cfg):
                 return _SimResult("complete", ids=c_ids, logp=c_logp)
             return _SimResult("failed", state=salvage(shortest, "same"),
                               settled=settled)
-        # (Terminal mode has no progress == m block here any more: the
+        # (Word modes have no progress == m block here any more: the
         # trailing-noise completion check above subsumes the old strict
         # rule -- chain earned + ender + no lettered fragment + exact
         # cover_to_morse equality -- which is now one way, not the only
@@ -1670,7 +1905,7 @@ def _run_sim(state, morse, cfg):
             settled_upto = progress
         if cfg.settle_advance > 0 \
                 and progress - state.offset >= cfg.settle_advance \
-                and not (cfg.mode == "terminal" and best_progress == m):
+                and not (cfg.mode != "letters" and best_progress == m):
             # Early stop (spec section 12): the sim has advanced far
             # enough past its origin -- end it OPEN here, depositing
             # the accumulated state (and the settled prefixes above)
@@ -1681,7 +1916,7 @@ def _run_sim(state, morse, cfg):
             return _SimResult("open", state=open_state(), settled=settled)
         keep = covering(shortest)
         if len(spans) - keep > cfg.stall_tokens \
-                and not (cfg.mode == "terminal" and best_progress == m):
+                and not (cfg.mode != "letters" and best_progress == m):
             return _SimResult("stalled", state=salvage(shortest, "rented"),
                               settled=settled)
     if used == 0:
@@ -1782,9 +2017,9 @@ def _finisher_attempt(state, morse, cfg):
     assembles it (a final word, then an ender placement), in two
     cases:
 
-    1. the state's own trailing fragment is already a gate-passing
-       word of the needed class, merely unsealed: one ender placement
-       seals it and ends the sentence;
+    1. the state's own trailing fragment already carries the needed
+       class under the active codec (merely unsealed): one ender
+       placement seals it and ends the sentence;
     2. a ranked final word of the needed class (word_candidates with
        ender=False, the guided step's call), followed by an ender
        placement from the extended context.
@@ -1810,8 +2045,7 @@ def _finisher_attempt(state, morse, cfg):
 
     text = tok.decode(state.ids[state.base:])
     frag = _trailing_fragment(text)
-    if frag and _is_complete_word(frag) \
-            and cfg.extractor.feed(frag) == sym:
+    if frag and _word_class(frag, cfg.extractor) == sym:
         ender = ender_from(state.ids)
         if ender is not None:
             ids = state.ids + list(ender[0])
@@ -1820,7 +2054,8 @@ def _finisher_attempt(state, morse, cfg):
     words = word_candidates(
         state.ids, lambda w: cfg.extractor.feed(w) == sym, False,
         cfg.cap, cfg.top_k, cfg.floor, cfg.banned, cfg.rng,
-        cfg.temperature, 4 * cfg.cap)
+        cfg.temperature, 4 * cfg.cap,
+        gate=lambda w: _is_complete_word(w, cfg.extractor))
     for add_ids, lp, _word in words[:cfg.guide_words]:
         ids = state.ids + list(add_ids)
         ender = ender_from(ids)
@@ -1852,10 +2087,12 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     knows nothing about terminal letters.
 
     `mode` selects the extractor instance: "terminal" (spec 5c/5d, the
-    word-based string scorer) or "letters" (spec 5e, the character-based
-    letter-run scorer over the marker letters `letters`). The frontier
-    mechanics -- salvage, failure memory, rent, stall -- are shared; only
-    the scorer and the escape estimator change shape.
+    word-based string scorer), "second" (spec section 18: the same
+    word-based machinery, judged by the second-letter codec) or
+    "letters" (spec 5e, the character-based letter-run scorer over the
+    marker letters `letters`). The frontier mechanics -- salvage,
+    failure memory, rent, stall -- are shared; only the scorer and
+    the escape estimator change shape.
 
     Live progress (unless progress=False): a "[frontier]" line whenever a
     deposit beats the best offset so far, showing that state's cover text
@@ -1887,13 +2124,13 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     fragment's first token, no exclusion, no charge), so the frontier
     holds a version that chooses the next word's opening freely; and
     a state whose attempts reach `guide_after` without progress is
-    GUIDED once (terminal mode only): one word_candidates call from
+    GUIDED once (word modes only): one word_candidates call from
     it deposits up to `guide_words` states with a ranked candidate
     word of the needed class appended, the source re-deposited marked
     guided so it can still be simmed. A guided step counts as one sim
     for the budget and the heartbeats.
 
-    Section 14 mechanisms: completion is PREFIX-WISE (terminal mode):
+    Section 14 mechanisms: completion is PREFIX-WISE (word modes):
     a sim whose text earned the whole chain at some prefix and later
     ends with a sentence-ender completes with its FULL text, trailing
     noise and all, once the text passes _verify_cover_prefix. And a
@@ -1913,7 +2150,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     decoder's judgement, declared on the extractor.
 
     Returns (text, cover, total_logp, ok), like word_search."""
-    if mode not in ("terminal", "letters"):
+    if mode not in ("terminal", "second", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
     if mode == "letters":
         letters = _validate_letters(letters)
@@ -1941,7 +2178,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                         mode=mode, letters=letters)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
-    cfg.extractor = extractor if extractor is not None else _MorseExtractor()
+    cfg.extractor = extractor if extractor is not None else (
+        _SecondExtractor() if mode == "second" else _MorseExtractor())
     start = tok(prompt, return_tensors=None)["input_ids"]
     frontier = _Frontier(morse, cfg)
     started = time.monotonic()
@@ -2014,7 +2252,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if state is None:
             break
         sims_run += 1
-        if (cfg.mode == "terminal" and state.offset == len(morse) - 1
+        if (cfg.mode != "letters" and state.offset == len(morse) - 1
                 and not state.finished):
             # The finisher step (spec section 14): one symbol left.
             # Rather than hoping a sim lands the final word and an
@@ -2042,7 +2280,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                 state.next_mass
             track(frontier.deposit(marked))
             state.finished = True
-        if (cfg.mode == "terminal" and cfg.guide_after > 0
+        if (cfg.mode != "letters" and cfg.guide_after > 0
                 and not state.guided
                 and state.attempts >= cfg.guide_after
                 and state.offset < len(morse)):
@@ -2060,7 +2298,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             cands = word_candidates(
                 state.ids, lambda w: cfg.extractor.feed(w) == sym, False,
                 cfg.cap, cfg.top_k, cfg.floor, cfg.banned, cfg.rng,
-                cfg.temperature, 4 * cfg.cap)
+                cfg.temperature, 4 * cfg.cap,
+                gate=lambda w: _is_complete_word(w, cfg.extractor))
             if cands:
                 marked = _FrontierState(
                     state.ids, state.base, offset=state.offset,
@@ -2159,7 +2398,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
 # --------------------------------------------------------------------------- #
 
 def _with_closing_break(morse):
-    """Append the closing word break to a terminal-mode chain (spec
+    """Append the closing word break to a word-mode chain (spec
     section 15): the codec's word gap -- three gap symbols, the "   "
     separator text_to_morse puts between plaintext words -- is
     appended if the chain does not already end with one.
@@ -2202,25 +2441,27 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     in its guided steps, spec section 13).
 
     `mode` is "terminal" (one symbol per word, read off its terminal
-    letter) or "letters" (spec 5e: one symbol per occurrence of a rare
+    letter), "second" (spec section 18: one symbol per word, read off
+    its SECOND letter; words with fewer than two letters are filler)
+    or "letters" (spec 5e: one symbol per occurrence of a rare
     marker letter anywhere in the text -- the high-relaxation instance;
     the generator may babble freely as long as it visits the markers of
-    `letters`, in dot/dash/gap order, in chain order). Letters mode is
-    frontier-only: the DFS fills one word per symbol and has no letters
-    semantics.
+    `letters`, in dot/dash/gap order, in chain order). Letters and
+    second modes are frontier-only: the DFS fills one word per symbol
+    by terminal letter and has no semantics for them.
 
     Returns (normalized_secret, morse, text, cover, logprob, ok), where `text` is
     the full sentence and `cover` is the generated continuation to reverse.
-    In terminal mode the returned `morse` is the extended chain, closing
+    In the word modes the returned `morse` is the extended chain, closing
     word break included (spec section 15)."""
     norm = normalize(secret)
     morse = text_to_morse(norm)              # 3-space word sep -> only . - and spaces
-    if mode == "terminal":
+    if mode in ("terminal", "second"):
         morse = _with_closing_break(morse)   # spec 15: the message closes itself
     if not morse:
         return norm, morse, prompt, "", 0.0, False
-    if mode == "letters" and search == "dfs":
-        raise ValueError("letters mode requires --search frontier")
+    if mode in ("letters", "second") and search == "dfs":
+        raise ValueError(f"{mode} mode requires --search frontier")
     if search == "dfs":
         text, cover, logp, ok = word_search(
             prompt, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
@@ -2266,15 +2507,15 @@ def main(argv=None):
     p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
     p.add_argument("--settle-advance", type=int, default=4, help="frontier: a sim stops early (depositing what it has) once it has advanced this many symbols past its starting offset; 0 disables the early stop")
     p.add_argument("--ratchet-window", type=int, default=8, help="frontier: prune states more than this many symbols behind the best offset ever reached; 0 disables the ratchet")
-    p.add_argument("--guide-after", type=int, default=3, help="frontier: after this many failed attempts from one state, guide it once -- one word-candidates call deposits ranked words of the needed class from it (terminal mode only); 0 disables guiding")
+    p.add_argument("--guide-after", type=int, default=3, help="frontier: after this many failed attempts from one state, guide it once -- one word-candidates call deposits ranked words of the needed class from it (word modes only); 0 disables guiding")
     p.add_argument("--guide-words", type=int, default=3, help="frontier: how many candidate words a guided step deposits")
     p.add_argument("--progress-every", type=int, default=25, help="frontier: print a heartbeat status line (sims, elapsed, max offset, best cover so far) every N sims; 0 disables heartbeats, new-best lines still print")
     p.add_argument("--no-progress", action="store_true", help="frontier: disable all live progress lines (new-best and heartbeat)")
-    p.add_argument("--mode", choices=("terminal", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
+    p.add_argument("--mode", choices=("terminal", "second", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); second = one symbol per word (its second letter; shorter words are filler); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
     p.add_argument("--letters", type=_validate_letters, default="jqz", help="letters mode: the 3 distinct marker letters for dot, dash, gap, in that order (default: jqz)")
     args = p.parse_args(argv)
-    if args.mode == "letters" and args.search == "dfs":
-        p.error("letters mode requires --search frontier")
+    if args.mode in ("letters", "second") and args.search == "dfs":
+        p.error(f"{args.mode} mode requires --search frontier")
     MODEL_NAME = args.model
     MODEL_DEVICE = args.device
     MODEL_DTYPE = args.dtype
@@ -2282,7 +2523,7 @@ def main(argv=None):
 
     norm = normalize(args.text)
     morse = text_to_morse(norm)
-    if args.mode == "terminal":
+    if args.mode in ("terminal", "second"):
         # Spec section 15: print (and report against) the extended
         # chain hide() will actually target, closing break included.
         morse = _with_closing_break(morse)
@@ -2328,10 +2569,11 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
            letters="jqz", search="frontier"):
     """Print one cover and its round trip; return 0 (pass), 1 (infeasible),
     or 2 (round-trip mismatch). Verification uses the active mode's
-    decoder: cover_to_morse (terminal letters of words) in terminal mode,
-    the marker-letter scan in letters mode.
+    decoder: cover_to_morse (terminal codec) in terminal mode, the
+    second-letter automaton's symbol scan in second mode, the
+    marker-letter scan in letters mode.
 
-    Terminal covers are judged by the spec sections 14-16 contract,
+    Word-mode covers are judged by the spec sections 14-16 contract,
     the same one the frontier's verifier uses: the cover's decoded
     symbol stream must have the (extended) chain as a prefix AND
     carry only the codec's padding symbols past it (section 16, so
@@ -2365,7 +2607,13 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
         morse_ok = recovered_morse == morse
         text_ok = decoded == norm
     else:
-        recovered_morse = cover_to_morse(cover)     # OUTPUT words -> morse (drops ender)
+        if mode == "second":
+            ext = _SecondExtractor()
+            recovered_morse = "".join(_cover_symbols(cover, ext))
+            padding = ext.padding_symbols
+        else:
+            recovered_morse = cover_to_morse(cover)     # OUTPUT words -> morse (drops ender)
+            padding = _MorseExtractor.padding_symbols
         # Spec sections 14/15: prefix verification against the
         # extended chain, and the message-length decode. The chain
         # ends with the closing word break, so the truncated decode
@@ -2375,7 +2623,6 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
         # declaration is the extractor's; report asks it, exactly as
         # the frontier's verifier does, so the two agree).
         decoded = morse_to_text(recovered_morse[:len(morse)])
-        padding = _MorseExtractor.padding_symbols
         morse_ok = recovered_morse[:len(morse)] == morse \
             and all(c in padding for c in recovered_morse[len(morse):])
         text_ok = decoded == norm or decoded.strip() == norm
