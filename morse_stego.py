@@ -440,10 +440,12 @@ class _FrontierState:
     are the viability estimate of section 3.4, computed once at deposit."""
 
     __slots__ = ("ids", "base", "offset", "pending", "frag_logp", "frag_ntok",
-                 "logp", "ntok", "excluded", "attempts", "escape", "next_mass")
+                 "logp", "ntok", "excluded", "attempts", "escape", "next_mass",
+                 "guided")
 
     def __init__(self, ids, base, offset=0, pending="", frag_logp=0.0,
-                 frag_ntok=0, logp=0.0, ntok=0, excluded=(), attempts=0):
+                 frag_ntok=0, logp=0.0, ntok=0, excluded=(), attempts=0,
+                 guided=False):
         self.ids = list(ids)
         self.base = base                  # len(prompt ids); cover starts here
         self.offset = offset              # chain symbols earned (== words in)
@@ -456,6 +458,9 @@ class _FrontierState:
         self.attempts = attempts          # failed sims launched from here
         self.escape = None                # section 3.4 estimate, set at deposit
         self.next_mass = None             # M for the next symbol, at deposit
+        self.guided = guided              # section 13: a guided step (one
+                                          # word_candidates call) has already
+                                          # been spent from this state
 
     def key(self):
         return tuple(self.ids)
@@ -487,6 +492,7 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
                   sim_tokens=256, mass_cutoff=0.95, alpha=1.0, beta=1.0,
                   rent=0.5, lookahead=3, frontier_max=None, stall_tokens=32,
                   settle_advance=4, ratchet_window=8,
+                  guide_after=3, guide_words=3,
                   mode="terminal", letters="jqz"):
     """Bundle the frontier search's parameters into one object.
 
@@ -510,6 +516,8 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.frontier_max = frontier_max
     cfg.settle_advance = settle_advance   # section 12: early stop (0 = off)
     cfg.ratchet_window = ratchet_window   # section 12: ratchet (0 = off)
+    cfg.guide_after = guide_after         # section 13: guided steps (0 = off)
+    cfg.guide_words = guide_words         # section 13: candidates per step
     cfg.tok = None
     cfg.banned = set()
     cfg.extractor = None                  # set by frontier_search (spec 5b)
@@ -962,58 +970,102 @@ def _escape_estimate_letters(ids, morse, offset, cfg):
     return total, (first_mass if first_mass is not None else 0.0)
 
 
+# Natural class shares of English word endings under the section 5f
+# re-spread (Brown corpus, token-weighted): the frozen price the cheap
+# escape estimator puts on every lookahead symbol past the first, whose
+# context it does not guess (spec section 13).
+_CLASS_SHARE = {".": 0.39, " ": 0.36, "-": 0.25}
+
+
+def _pending_keeps_reachable(surface, pending, needed, extractor):
+    """Does this next token keep `needed` reachable for the pending
+    fragment? (The cheap estimator's per-token question, spec 13.)
+
+    A token keeps the needed symbol reachable in exactly two ways:
+
+    - it CONTINUES the fragment (no leading space) and the resulting
+      longer fragment still has the needed class among its possible
+      classes -- wordlist arithmetic only, no model pass; or
+    - it SEALS the fragment where it stands (a word-start token, an
+      ender, bare whitespace) and the fragment as it stands is a
+      gate-passing complete word whose class IS the needed symbol.
+
+    A continuation token that itself contains the sealing whitespace
+    completes the word inside the token; that word is then judged
+    directly, like a seal. Everything else contributes nothing."""
+    cls = _classify(surface)
+    if cls is not None:
+        kind, core = cls
+        if kind == "cont":
+            return needed in _possible_classes(pending + core)
+        # "start" / "ender": the fragment is judged as it stands.
+        return _is_complete_word(pending) and extractor.feed(pending) == needed
+    if not surface.strip() or surface[0].isspace():
+        # Bare whitespace, or a word-start the classifier rejects (it
+        # contains further whitespace): either way the fragment seals.
+        return _is_complete_word(pending) and extractor.feed(pending) == needed
+    run = re.match(r"\S+", surface).group()
+    if surface[len(run):][:1].isspace():
+        word = pending + run              # completed inside this token
+        return _is_complete_word(word) and extractor.feed(word) == needed
+    return needed in _possible_classes(pending + run)
+
+
 def _escape_estimate(ids, morse, offset, pending, cfg):
     """Viability of what remains (spec 3.4): (sum of log M, first M).
 
-    M(symbol | context) is the total probability mass the model assigns to
-    complete words of the required class. For a symbol at a word boundary it
-    is estimated from one word_candidates() pass -- the sum of the found
-    words' path probabilities -- reusing the DFS machinery in its narrowed
-    role. For a pending fragment, M is the mass of continuation tokens that
-    keep the fragment completable to the required class (one distribution
-    pass, no word assembly). Symbols past the first are estimated at the
-    *same* context: the estimator does not guess the words in between, so
-    it is a frozen-context approximation -- cheap, and honest about being
-    one (spec section 11 leaves the accurate version open)."""
+    Terminal mode is the CHEAP estimator of spec section 13: exactly
+    ONE distribution pass per estimate (the top --top-k next tokens at
+    the state's context), and everything else is wordlist arithmetic.
+    The version this replaced re-ran word_candidates() -- several
+    uncached full-prefix model passes -- for every lookahead symbol of
+    every deposit, and once settling multiplied the deposit rate it,
+    not the sims, was the dominant cost of a real run.
+
+    next_mass, for the chain's next symbol, is the mass of next tokens
+    that keep that symbol reachable: for a lettered pending fragment,
+    tokens that grow it toward a needed-class completion or seal it as
+    the needed class (_pending_keeps_reachable); at a clean boundary,
+    tokens whose first word-fragment can still complete to the needed
+    class (its _possible_classes). A no-letter pending fragment is
+    filler in progress: it constrains nothing, so the boundary rule
+    prices the state. Past the first symbol, each remaining lookahead
+    symbol is priced at its natural class share (_CLASS_SHARE) -- the
+    context there is not guessed at all, which is cruder than the old
+    frozen-context word_candidates estimate and much cheaper; the
+    estimator stays deterministic (no RNG anywhere in it). At the
+    chain's end the only remaining event is the sentence-ender, priced
+    from the same single distribution as the mass of tokens that open
+    with one."""
     if cfg.mode == "letters":
         return _escape_estimate_letters(ids, morse, offset, cfg)
-    total = 0.0
-    first_mass = None
-    pos = offset
-    if pending and any(c.isalpha() for c in pending):
-        # A lettered fragment must complete to the next symbol: M is the
-        # mass of continuations keeping that class reachable. (A no-letter
-        # pending fragment is filler in progress -- it constrains nothing,
-        # so it gets no term here and the boundary estimate below stands.)
-        sym = morse[pos]
+    pairs = _token_candidates(ids, cfg.top_k)   # THE one distribution pass
+    live = [(v, i) for v, i in pairs
+            if v >= cfg.floor and i not in cfg.banned]
+    if offset >= len(morse):
         mass = 0.0
-        for v, i in _token_candidates(ids, cfg.top_k):
-            if v < cfg.floor or i in cfg.banned:
-                continue
-            cls = _classify(_text(i))
-            if cls is None or cls[0] != "cont":
-                continue
-            if sym in _possible_classes(pending + cls[1]):
+        for v, i in live:
+            s = _text(i).lstrip()
+            if s and s[0] in ENDERS:
                 mass += math.exp(v)
-        total += math.log(max(mass, 1e-9))
-        first_mass = mass
-        pos += 1
-    end = min(offset + cfg.lookahead, len(morse) + 1)
-    for j in range(pos, end):
-        if j == len(morse):               # the postcondition: a sentence-ender
-            cands = word_candidates(ids, lambda w: w.strip() in ENDERS, True,
-                                    cfg.cap, cfg.top_k, cfg.floor, cfg.banned,
-                                    None, 1.0, 4 * cfg.cap)
-        else:
-            sym = morse[j]
-            cands = word_candidates(ids, lambda w: cfg.extractor.feed(w) == sym,
-                                    False, cfg.cap, cfg.top_k, cfg.floor,
-                                    cfg.banned, None, 1.0, 4 * cfg.cap)
-        mass = sum(math.exp(lp) for _, lp, _ in cands)
-        total += math.log(max(mass, 1e-9))
-        if first_mass is None:
-            first_mass = mass
-    return total, (first_mass if first_mass is not None else 0.0)
+        return math.log(max(mass, 1e-9)), mass
+    needed = morse[offset]
+    mass = 0.0
+    if pending and any(c.isalpha() for c in pending):
+        for v, i in live:
+            if _pending_keeps_reachable(_text(i), pending, needed,
+                                         cfg.extractor):
+                mass += math.exp(v)
+    else:
+        for v, i in live:
+            m = re.search(r"\S+", _text(i))
+            if m and needed in _possible_classes(m.group()):
+                mass += math.exp(v)
+    total = math.log(max(mass, 1e-9))
+    end = min(offset + cfg.lookahead, len(morse))
+    for j in range(offset + 1, end):
+        total += math.log(_CLASS_SHARE[morse[j]])
+    return total, mass
 
 
 def _state_score(state, cfg):
@@ -1143,8 +1195,9 @@ class _Frontier:
                 old.logp, old.ntok = state.logp, state.ntok
                 old.attempts = state.attempts
             old.excluded |= state.excluded
-            self._push(old)
-            return old
+            old.guided = old.guided or state.guided   # a guided step spent
+            self._push(old)                           # from either history
+            return old                                # stays spent (sec. 13)
         self.states[key] = state
         self._push(state)
         if (self.cfg.frontier_max is not None
@@ -1494,7 +1547,7 @@ def _ellipsize(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _backed_off_state(state, morse, cfg):
+def _backed_off_state(state, morse, cfg, charge=True):
     """The escape route from a state pinned by its own pending fragment.
 
     A state whose text ends in a lettered fragment can be a trap: the
@@ -1521,7 +1574,17 @@ def _backed_off_state(state, morse, cfg):
     prorated by token count (the state's aggregate cannot be itemised
     per token -- the same approximation salvage uses for that case).
     Returns None when the state carries no lettered pending fragment;
-    in letters mode pending is always "", so this never engages there."""
+    in letters mode pending is always "", so this never engages there.
+
+    With charge=False the same truncation builds the state's
+    CLEAN-BOUNDARY TWIN (spec section 13): no token is added to the
+    failure memory and no attempt is charged, because nothing has
+    failed -- the twin is deposited proactively, alongside a settled or
+    open state, so the frontier always holds a version of that prefix
+    which gets to choose the next word's opening freely instead of
+    inheriting the fragment from a previous sim's momentum. The
+    backed-off state above is the reactive, failure-charged version
+    of the same truncation."""
     frag = state.pending
     if not frag or not any(c.isalpha() for c in frag):
         return None
@@ -1546,12 +1609,18 @@ def _backed_off_state(state, morse, cfg):
     _, b_prog, _ = _score_text(b_text, morse, 0, cfg)
     n = len(cover_ids)
     b_logp = state.logp * keep / n if n else 0.0
+    if charge:
+        excluded = state.excluded | {cover_ids[keep]}
+        attempts = state.attempts + 1
+    else:                                 # the twin: no failure, no charge
+        excluded = set(state.excluded)
+        attempts = state.attempts
     return _FrontierState(b_ids, state.base, offset=b_prog,
                           pending=("" if cfg.mode == "letters" else
                                    _trailing_fragment(b_text)),
                           logp=b_logp, ntok=keep,
-                          excluded=state.excluded | {cover_ids[keep]},
-                          attempts=state.attempts + 1)
+                          excluded=excluded,
+                          attempts=attempts)
 
 
 def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
@@ -1560,7 +1629,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     rent=0.5, lookahead=3, stall_tokens=32, extractor=None,
                     mode="terminal", letters="jqz",
                     progress_every=25, progress=True,
-                    settle_advance=4, ratchet_window=8):
+                    settle_advance=4, ratchet_window=8,
+                    guide_after=3, guide_words=3):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -1600,6 +1670,20 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     behind the best offset ever deposited (0 disables the ratchet),
     so the queue stops re-litigating the opening symbols.
 
+    Section 13 mechanisms: the terminal escape estimate is CHEAP (one
+    distribution pass per deposit, priced by wordlist arithmetic and
+    natural class shares -- see _escape_estimate); every settled or
+    open state carrying a lettered pending fragment also deposits its
+    CLEAN-BOUNDARY TWIN (the same prefix truncated to just before the
+    fragment's first token, no exclusion, no charge), so the frontier
+    holds a version that chooses the next word's opening freely; and
+    a state whose attempts reach `guide_after` without progress is
+    GUIDED once (terminal mode only): one word_candidates call from
+    it deposits up to `guide_words` states with a ranked candidate
+    word of the needed class appended, the source re-deposited marked
+    guided so it can still be simmed. A guided step counts as one sim
+    for the budget and the heartbeats.
+
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -1625,6 +1709,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                         frontier_max=frontier_max, stall_tokens=stall_tokens,
                         settle_advance=settle_advance,
                         ratchet_window=ratchet_window,
+                        guide_after=guide_after, guide_words=guide_words,
                         mode=mode, letters=letters)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
@@ -1682,6 +1767,18 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if cfg.ratchet_window > 0:
             frontier.prune_below(best_offset - cfg.ratchet_window)
 
+    def deposit_twin(state):
+        # The clean-boundary twin (spec section 13): a settled or open
+        # state carrying a lettered pending fragment also deposits the
+        # same prefix truncated to just before the fragment's first
+        # token -- no exclusion, no charge -- so the frontier holds a
+        # version of the state that chooses the next word's opening
+        # freely. (In letters mode pending is always "", so
+        # _backed_off_state returns None and this never engages.)
+        twin = _backed_off_state(state, morse, cfg, charge=False)
+        if twin is not None:
+            track(frontier.deposit(twin))
+
     track(frontier.deposit(_FrontierState(list(start), len(start))),
           announce=False)
     for _ in range(max_sims):
@@ -1689,6 +1786,60 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         if state is None:
             break
         sims_run += 1
+        if (cfg.mode == "terminal" and cfg.guide_after > 0
+                and not state.guided
+                and state.attempts >= cfg.guide_after
+                and state.offset < len(morse)):
+            # A guided step (spec section 13): sims from this state
+            # have failed guide_after times without the frontier
+            # moving, so stop asking the model to babble and ASK it
+            # directly -- one word_candidates call for the symbol the
+            # chain needs here, its ranked words deposited as states.
+            # The source is re-deposited marked guided (it may still
+            # be simmed later; it is never guided twice). If
+            # word_candidates finds nothing, fall through to a normal
+            # sim for this pop. The step counts as one sim: sims_run
+            # was already charged at the pop.
+            sym = morse[state.offset]
+            cands = word_candidates(
+                state.ids, lambda w: cfg.extractor.feed(w) == sym, False,
+                cfg.cap, cfg.top_k, cfg.floor, cfg.banned, cfg.rng,
+                cfg.temperature, 4 * cfg.cap)
+            if cands:
+                marked = _FrontierState(
+                    state.ids, state.base, offset=state.offset,
+                    pending=state.pending, frag_logp=state.frag_logp,
+                    frag_ntok=state.frag_ntok, logp=state.logp,
+                    ntok=state.ntok, excluded=state.excluded,
+                    attempts=state.attempts, guided=True)
+                marked.escape, marked.next_mass = state.escape, \
+                    state.next_mass
+                track(frontier.deposit(marked))
+                for add_ids, lp, word in cands[:cfg.guide_words]:
+                    # The offset counts the placed word OPTIMISTICALLY:
+                    # the word is present in the ids but unsealed, and
+                    # the scorer remains the arbiter on any continuation
+                    # -- if a later token grows the word into another
+                    # class, the sim judging that text fails it there
+                    # and salvage rolls back to a verified prefix. The
+                    # state therefore carries pending="" rather than
+                    # the word: the word's symbol is already counted in
+                    # the offset, so there is no fragment awaiting the
+                    # NEXT symbol -- and pending=word would make the
+                    # deposit prune price the word against that next
+                    # symbol and truncate the placed word away (at the
+                    # chain's last symbol, always). The word itself
+                    # stays in the ids, where the scorer reads it.
+                    gs = _FrontierState(
+                        state.ids + list(add_ids), state.base,
+                        offset=state.offset + 1, pending="",
+                        logp=state.logp + lp,
+                        ntok=state.ntok + len(add_ids),
+                        attempts=0, excluded=())
+                    track(frontier.deposit(gs))
+                ratchet()
+                heartbeat()
+                continue
         result = _run_sim(state, morse, cfg)
         if result.kind == "complete":
             return (tok.decode(result.ids), tok.decode(result.ids[len(start):]),
@@ -1700,12 +1851,15 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             heartbeat()
             continue
         track(frontier.deposit(result.state))
+        if result.kind == "open":
+            deposit_twin(result.state)
         for st in result.settled:
             # Settle along the sim (spec section 12): every progress
             # high the sim reached is a state in its own right. A
             # record that coincides with the result state (or another
             # record) merges into it via the frontier's keying.
             track(frontier.deposit(st))
+            deposit_twin(st)
         if result.kind in ("failed", "stalled"):
             # Backed-off salvage: if the popped state is pinned by a
             # lettered pending fragment inside its own ids, also
@@ -1713,6 +1867,20 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             # token excluded -- the escape route the sim's own salvage
             # (which re-deposits the pinned state) cannot provide.
             backed = _backed_off_state(state, morse, cfg)
+            if backed is not None:
+                track(frontier.deposit(backed))
+            # The same, for the salvage itself (spec section 13): a
+            # salvage can arrive ALREADY pinned -- its kept prefix ends
+            # in a fragment that seals the wrong way -- and if a
+            # higher-scoring state (notably its own clean-boundary
+            # twin) monopolises the pops, the salvage may never be
+            # popped, so waiting to back off until it is popped can
+            # starve the escape forever (the twin's sims regenerate
+            # the trap token, and each cycle's fresh salvage charges
+            # no rent). Depositing its backed-off form now guarantees
+            # the route exists; where a twin of the same ids is also
+            # deposited, the two merge and the exclusion unions in.
+            backed = _backed_off_state(result.state, morse, cfg)
             if backed is not None:
                 track(frontier.deposit(backed))
         ratchet()
@@ -1738,7 +1906,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
          mode="terminal", letters="jqz", progress_every=25, progress=True,
-         settle_advance=4, ratchet_window=8):
+         settle_advance=4, ratchet_window=8, guide_after=3, guide_words=3):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -1750,7 +1918,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     so a natural fusion (a word plus a comma, say) competes fairly and a
     poor one loses to any good single word. `cap` is the longest word (in
     tokens) the DFS candidate list may reach (the frontier search uses it
-    only in its escape-mass estimator).
+    in its guided steps, spec section 13).
 
     `mode` is "terminal" (one symbol per word, read off its terminal
     letter) or "letters" (spec 5e: one symbol per occurrence of a rare
@@ -1780,7 +1948,8 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             beta=beta, rent=rent, lookahead=lookahead,
             stall_tokens=stall_tokens, mode=mode, letters=letters,
             progress_every=progress_every, progress=progress,
-            settle_advance=settle_advance, ratchet_window=ratchet_window)
+            settle_advance=settle_advance, ratchet_window=ratchet_window,
+            guide_after=guide_after, guide_words=guide_words)
     return norm, morse, text, cover, logp, ok
 
 
@@ -1812,6 +1981,8 @@ def main(argv=None):
     p.add_argument("--stall-tokens", type=int, default=32, help="frontier: tokens a sim may spend without earning a symbol before it is terminated as stalled")
     p.add_argument("--settle-advance", type=int, default=4, help="frontier: a sim stops early (depositing what it has) once it has advanced this many symbols past its starting offset; 0 disables the early stop")
     p.add_argument("--ratchet-window", type=int, default=8, help="frontier: prune states more than this many symbols behind the best offset ever reached; 0 disables the ratchet")
+    p.add_argument("--guide-after", type=int, default=3, help="frontier: after this many failed attempts from one state, guide it once -- one word-candidates call deposits ranked words of the needed class from it (terminal mode only); 0 disables guiding")
+    p.add_argument("--guide-words", type=int, default=3, help="frontier: how many candidate words a guided step deposits")
     p.add_argument("--progress-every", type=int, default=25, help="frontier: print a heartbeat status line (sims, elapsed, max offset, best cover so far) every N sims; 0 disables heartbeats, new-best lines still print")
     p.add_argument("--no-progress", action="store_true", help="frontier: disable all live progress lines (new-best and heartbeat)")
     p.add_argument("--mode", choices=("terminal", "letters"), default="terminal", help="extractor instance: terminal = one symbol per word (its terminal letter); letters = high-relaxation letter-run mode, one symbol per rare marker letter anywhere in the text (frontier search only)")
@@ -1856,7 +2027,8 @@ def main(argv=None):
             letters=args.letters, progress_every=args.progress_every,
             progress=not args.no_progress,
             settle_advance=args.settle_advance,
-            ratchet_window=args.ratchet_window)
+            ratchet_window=args.ratchet_window,
+            guide_after=args.guide_after, guide_words=args.guide_words)
         rc = max(rc, report(text, cover, logp, morse, norm, ok,
                             mode=args.mode, letters=args.letters,
                             search=args.search))
