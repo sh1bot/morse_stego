@@ -4,8 +4,9 @@ reach. morse_stego uses this only as a fallback; keeping it here keeps the core
 file tight.
 
 The model is deliberately small and the corpus is a "word-ending pangram": short
-words grouped so that every final-letter *class* -- vowel (dot), consonant
-(dash), and 'y' (gap) -- follows every other, plus a '.' sentence-ender. That is
+words grouped so that every terminal-letter *class* -- {d,n,o,t,y} (dot),
+{e,g,s} (gap), and the remaining letters (dash) -- follows every other, plus
+a '.' sentence-ender. That is
 all the constrained search needs, since a morse symbol is read off a word's last
 letter. A few hundred training steps concentrate the next-token distribution
 enough that the best-first search actually finds legal cover text (an untrained
@@ -16,20 +17,22 @@ once and later runs just load.
 
 import os
 
-# Short words grouped by the class of their final letter. Balanced coverage of
+# Short words grouped by the class of their terminal letter, under the
+# frequency-matched re-spread in morse_codec.wordtomorse. Balanced coverage of
 # all three morse symbols is what makes arbitrary messages encodable.
-_VOWEL = ["be", "we", "he", "me", "she", "see", "sea", "tea", "the", "so", "go",
-          "no", "to", "do", "two", "blue", "true", "free", "tree", "toe", "a"]
-_CONS = ["is", "it", "in", "on", "an", "at", "of", "or", "as", "us", "sun",
-         "run", "man", "can", "red", "bed", "dog", "cat", "top", "big", "far",
-         "for", "war", "not", "let"]
-_YEND = ["by", "my", "day", "way", "say", "may", "sky", "dry", "try", "fly",
-         "cry", "why", "any", "many", "very", "stay", "play", "gray"]
+_DOT = ["so", "go", "no", "to", "do", "two", "it", "at", "cat", "not", "let",
+        "in", "on", "an", "sun", "run", "man", "can", "red", "bed", "by",
+        "my", "day", "way", "say", "may", "sky", "dry", "try", "fly", "cry",
+        "why", "any", "many", "very", "stay", "play", "gray"]
+_GAP = ["be", "we", "he", "me", "she", "see", "the", "blue", "true", "free",
+        "tree", "toe", "dog", "big", "is", "as", "us"]
+_DASH = ["sea", "tea", "a", "of", "or", "far", "for", "war", "top", "car",
+         "star", "up", "cup", "if", "off"]
 
 # Cache dir + a version tag so changing the corpus or hyperparameters retrains.
 CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
-    "morse_stego", "offline-gpt2-v2")
+    "morse_stego", "offline-gpt2-v3")
 
 _STEPS = 900
 _SEED = 0
@@ -44,8 +47,8 @@ def _corpus():
     """A deterministic corpus of short sentences cycling the ending classes so
     every word-ending kind is seen following every other, half of them seeded
     with the default prompt so the model learns to continue it."""
-    orders = [(_VOWEL, _CONS, _YEND), (_CONS, _VOWEL, _YEND), (_YEND, _VOWEL, _CONS),
-              (_VOWEL, _YEND, _CONS), (_CONS, _YEND, _VOWEL), (_YEND, _CONS, _VOWEL)]
+    orders = [(_DOT, _DASH, _GAP), (_DASH, _DOT, _GAP), (_GAP, _DOT, _DASH),
+              (_DOT, _GAP, _DASH), (_DASH, _GAP, _DOT), (_GAP, _DASH, _DOT)]
     sents = []
     for a, b, c in orders:
         for i in range(30):
