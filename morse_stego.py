@@ -3162,7 +3162,7 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
             print("Try a lower --floor, a higher --top-k, or a higher --cap.")
         return 1
 
-    print(f"\ncover text  : {text!r}")
+    print(f"\ncover text  : {cover!r}")
     words = message_words(cover)
     print(f"logprob     : {logp:.2f}   ({len(words)} words)")
 
