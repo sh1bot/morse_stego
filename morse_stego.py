@@ -2898,13 +2898,46 @@ def _with_closing_break(morse):
     return morse
 
 
+def _read_preamble(path):
+    """The text of a --preamble file (spec section 21), read as UTF-8
+    and returned VERBATIM -- no stripping or editing; the separator
+    rule in _seed_text keys on the file's own final character. A file
+    the user explicitly named must never be silently ignored, so an
+    unreadable file (missing, a directory, undecodable) raises a
+    ValueError naming the path; main() turns it into a clean error."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"cannot read preamble file {path!r}: {e}") from e
+
+
+def _seed_text(prompt, preamble=None):
+    """The seed string the searches tokenise (spec section 21): the
+    preamble file's text PREPENDED to the prompt, as ONE string, so
+    the single tokenisation downstream sees the join exactly as a
+    real tokenizer would (BPE merges across it are part of the
+    conditioning). Separator rule: a non-empty preamble that does
+    not end with whitespace is joined with a single "\\n"; one that
+    already ends with whitespace is concatenated verbatim. An empty
+    file (or no --preamble) is exactly the prompt alone."""
+    if preamble is None:
+        return prompt
+    pre = _read_preamble(preamble)
+    if not pre:
+        return prompt
+    if pre[-1].isspace():
+        return pre + prompt
+    return pre + "\n" + prompt
+
+
 def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          budget=50_000, cap=2, seed=None, temperature=1.0, search="frontier",
          sims=200, sim_tokens=256, mass_cutoff=0.95, frontier_max=None,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
          mode="terminal", letters="jqz", progress_every=25, progress=True,
          settle_advance=4, ratchet_window=8, guide_after=3, guide_words=3,
-         cursor=True, locality_margin=1.0):
+         cursor=True, locality_margin=1.0, preamble=None):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -2931,7 +2964,15 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
     Returns (normalized_secret, morse, text, cover, logprob, ok), where `text` is
     the full sentence and `cover` is the generated continuation to reverse.
     In the word modes the returned `morse` is the extended chain, closing
-    word break included (spec section 15)."""
+    word break included (spec section 15).
+
+    `preamble` (spec section 21) is a FILE PATH: its text is prepended
+    to the prompt and the combined string is the seed both searches
+    tokenise (once, as a single string -- see _seed_text). It is
+    conditioning only: never scored, never fed to the extractor, and
+    never part of the cover or the decode, exactly like the prompt
+    itself -- the searches treat the seed ids as an opaque prefix and
+    the cover is everything after them."""
     norm = normalize(secret)
     morse = text_to_morse(norm)              # 3-space word sep -> only . - and spaces
     if mode in ("terminal", "second"):
@@ -2940,13 +2981,19 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
         return norm, morse, prompt, "", 0.0, False
     if mode in ("letters", "second") and search == "dfs":
         raise ValueError(f"{mode} mode requires --search frontier")
+    # Spec section 21: the seed TEXT is the preamble text + prompt
+    # combined (or the prompt alone); both searches tokenise it once
+    # and treat the ids as an opaque prefix, so this is the entire
+    # mechanism. (Named seed_text, not seed: `seed` here is the RNG
+    # seed the searches sample with.)
+    seed_text = _seed_text(prompt, preamble)
     if search == "dfs":
         text, cover, logp, ok = word_search(
-            prompt, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
+            seed_text, morse, cap=cap, top_k=top_k, floor=floor, budget=budget,
             seed=seed, temperature=temperature)
     else:
         text, cover, logp, ok = frontier_search(
-            prompt, morse, cap=cap, top_k=top_k, floor=floor, seed=seed,
+            seed_text, morse, cap=cap, top_k=top_k, floor=floor, seed=seed,
             temperature=temperature, max_sims=sims, sim_tokens=sim_tokens,
             mass_cutoff=mass_cutoff, frontier_max=frontier_max, alpha=alpha,
             beta=beta, rent=rent, lookahead=lookahead,
@@ -2963,6 +3010,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Hide a string in LM text via morse, then verify it decodes back.")
     p.add_argument("text", help="the string to hide (letters/digits; case & punctuation are normalized away)")
     p.add_argument("--prompt", default="The weather today is", help="seed prompt for the cover text")
+    p.add_argument("--preamble", default=None, metavar="FILE", help="text file prepended to the prompt as conditioning (spec section 21): tokenised with the prompt as one seed string, never scored and never part of the cover")
     p.add_argument("--model", default=MODEL_NAME, help="HF hub id or local model directory (or set MORSE_MODEL)")
     p.add_argument("--device", default=MODEL_DEVICE, help="cuda / mps / cpu (default: auto-detect)")
     p.add_argument("--dtype", default=MODEL_DTYPE, help="torch dtype, e.g. bfloat16 / float16 / float32 (default: auto)")
@@ -3023,26 +3071,31 @@ def main(argv=None):
         seeds = [base + i for i in range(count)]
 
     rc = 0
-    for n, sd in enumerate(seeds, 1):
-        if count > 1:
-            print(f"\n--- variant {n}/{count} (seed {sd}) ---")
-        _, _, text, cover, logp, ok = hide(
-            args.text, prompt=args.prompt, floor=args.floor, top_k=args.top_k,
-            budget=args.budget, cap=args.cap, seed=sd,
-            temperature=args.temperature, search=args.search, sims=args.sims,
-            sim_tokens=args.sim_tokens, mass_cutoff=args.mass_cutoff,
-            frontier_max=args.frontier_max, alpha=args.alpha, beta=args.beta,
-            rent=args.rent, lookahead=args.lookahead,
-            stall_tokens=args.stall_tokens, mode=args.mode,
-            letters=args.letters, progress_every=args.progress_every,
-            progress=not args.no_progress,
-            settle_advance=args.settle_advance,
-            ratchet_window=args.ratchet_window,
-            guide_after=args.guide_after, guide_words=args.guide_words,
-            cursor=not args.no_cursor)
-        rc = max(rc, report(text, cover, logp, morse, norm, ok,
-                            mode=args.mode, letters=args.letters,
-                            search=args.search))
+    try:
+        for n, sd in enumerate(seeds, 1):
+            if count > 1:
+                print(f"\n--- variant {n}/{count} (seed {sd}) ---")
+            _, _, text, cover, logp, ok = hide(
+                args.text, prompt=args.prompt, floor=args.floor, top_k=args.top_k,
+                budget=args.budget, cap=args.cap, seed=sd,
+                temperature=args.temperature, search=args.search, sims=args.sims,
+                sim_tokens=args.sim_tokens, mass_cutoff=args.mass_cutoff,
+                frontier_max=args.frontier_max, alpha=args.alpha, beta=args.beta,
+                rent=args.rent, lookahead=args.lookahead,
+                stall_tokens=args.stall_tokens, mode=args.mode,
+                letters=args.letters, progress_every=args.progress_every,
+                progress=not args.no_progress,
+                settle_advance=args.settle_advance,
+                ratchet_window=args.ratchet_window,
+                guide_after=args.guide_after, guide_words=args.guide_words,
+                cursor=not args.no_cursor, preamble=args.preamble)
+            rc = max(rc, report(text, cover, logp, morse, norm, ok,
+                                mode=args.mode, letters=args.letters,
+                                search=args.search))
+    except ValueError as e:
+        # A user-facing error (e.g. an unreadable --preamble file):
+        # a clear message and a nonzero exit, never a traceback.
+        p.error(str(e))
     return rc
 
 
