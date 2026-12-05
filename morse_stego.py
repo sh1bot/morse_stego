@@ -175,6 +175,11 @@ def _is_complete_word(word, extractor=None):
 # leading space) makes the cover text far more lucid; --device / --dtype control
 # where and how it runs.
 MODEL_NAME = os.environ.get("MORSE_MODEL", "distilgpt2")
+# A model the user NAMED -- via --model or MORSE_MODEL -- is explicit:
+# if it cannot be loaded, the run fails loudly (ModelLoadError) rather
+# than silently falling back to the offline tiny GPT-2 and producing a
+# run on the wrong model. Only the unnamed default keeps the fallback.
+MODEL_EXPLICIT = bool(os.environ.get("MORSE_MODEL"))
 MODEL_DEVICE = os.environ.get("MORSE_DEVICE")            # None -> auto-detect
 MODEL_DTYPE = os.environ.get("MORSE_DTYPE")              # None -> auto by device
 TRUST_REMOTE_CODE = os.environ.get("MORSE_TRUST_REMOTE_CODE", "") not in ("", "0")
@@ -192,11 +197,22 @@ def _resolve_device():
     return "cpu"
 
 
+class ModelLoadError(RuntimeError):
+    """An explicitly requested model (--model / MORSE_MODEL) could not be
+    loaded. Raised instead of falling back: a run on the wrong model is
+    worse than no run. main() turns it into a clean error exit."""
+
+
 def get_model():
     """Return (tokenizer, model), loading once. Any HF causal LM named by --model /
     MORSE_MODEL (or a local directory), else the trained tiny GPT-2 from
     offline_model -- only the text quality differs, the constraints are enforced
     identically either way.
+
+    The offline fallback applies ONLY to the unnamed default model. A model
+    the user explicitly named that fails to load -- gated repo, typo, a
+    missing quantisation backend -- raises ModelLoadError instead of
+    silently producing a run on the tiny GPT-2.
 
     The local Hugging Face cache is tried first with no network call, so once a
     model has been fetched later runs load it silently. Set HF_HOME to a
@@ -232,6 +248,15 @@ def get_model():
         try:                                     # 2) download, populating the cache
             tok, model = _load(False); via = "download"
         except Exception as e:                   # 3) offline trained tiny GPT-2
+            if MODEL_EXPLICIT:
+                raise ModelLoadError(
+                    f"could not load the model you asked for: {MODEL_NAME!r} "
+                    f"({type(e).__name__}: {e}). Not falling back to another "
+                    "model. If it is gated, accept its licence on the Hugging "
+                    "Face hub and make a token available (HF_TOKEN or "
+                    "`hf auth login`); if the checkpoint needs a backend "
+                    "package (e.g. an AWQ/GPTQ build), install that first."
+                ) from e
             from offline_model import load_offline_model
             print(f"[no HF access ({type(e).__name__}); using offline tiny GPT-2 — "
                   f"text is gibberish but constraints are real]\n")
@@ -3046,12 +3071,13 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
 
 
 def main(argv=None):
-    global MODEL_NAME, MODEL_DEVICE, MODEL_DTYPE, TRUST_REMOTE_CODE
+    global MODEL_NAME, MODEL_DEVICE, MODEL_DTYPE, TRUST_REMOTE_CODE, \
+        MODEL_EXPLICIT
     p = argparse.ArgumentParser(description="Hide a string in LM text via morse, then verify it decodes back.")
     p.add_argument("text", help="the string to hide (letters/digits; case & punctuation are normalized away)")
     p.add_argument("--prompt", default="The weather today is", help="seed prompt for the cover text")
     p.add_argument("--preamble", default=None, metavar="FILE", help="text file prepended to the prompt as conditioning (spec section 21): tokenised with the prompt as one seed string, never scored and never part of the cover")
-    p.add_argument("--model", default=MODEL_NAME, help="HF hub id or local model directory (or set MORSE_MODEL)")
+    p.add_argument("--model", default=None, help="HF hub id or local model directory (or set MORSE_MODEL; default: distilgpt2, the only model that falls back to the offline tiny GPT-2 when it cannot be loaded -- a model named here fails loudly instead)")
     p.add_argument("--device", default=MODEL_DEVICE, help="cuda / mps / cpu (default: auto-detect)")
     p.add_argument("--dtype", default=MODEL_DTYPE, help="torch dtype, e.g. bfloat16 / float16 / float32 (default: auto)")
     p.add_argument("--trust-remote-code", action="store_true", default=TRUST_REMOTE_CODE, help="allow models that ship custom code")
@@ -3084,7 +3110,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.mode in ("letters", "second") and args.search == "dfs":
         p.error(f"{args.mode} mode requires --search frontier")
-    MODEL_NAME = args.model
+    if args.model is not None:
+        MODEL_NAME = args.model
+        MODEL_EXPLICIT = True
     MODEL_DEVICE = args.device
     MODEL_DTYPE = args.dtype
     TRUST_REMOTE_CODE = args.trust_remote_code
@@ -3132,9 +3160,10 @@ def main(argv=None):
             rc = max(rc, report(text, cover, logp, morse, norm, ok,
                                 mode=args.mode, letters=args.letters,
                                 search=args.search))
-    except ValueError as e:
-        # A user-facing error (e.g. an unreadable --preamble file):
-        # a clear message and a nonzero exit, never a traceback.
+    except (ValueError, ModelLoadError) as e:
+        # A user-facing error (e.g. an unreadable --preamble file, or an
+        # explicitly requested model that could not be loaded): a clear
+        # message and a nonzero exit, never a traceback.
         p.error(str(e))
     return rc
 
