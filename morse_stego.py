@@ -718,7 +718,7 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
                   settle_advance=4, ratchet_window=8,
                   guide_after=3, guide_words=3,
                   mode="terminal", letters="jqz",
-                  cursor=True, locality_window=8):
+                  cursor=True, locality_window=8, locality_margin=1.0):
     """Bundle the frontier search's parameters into one object.
 
     tok/banned are filled in by frontier_search once the model is loaded;
@@ -751,6 +751,10 @@ def _frontier_cfg(seed=None, temperature=1.0, cap=2, top_k=200, floor=-18.0,
     cfg.letters = letters                 # marker letters, dot/dash/gap order
     cfg.cursor = cursor                   # section 19: one shared KV cache
     cfg.locality_window = locality_window  # section 19: pop-time window
+    cfg.locality_margin = locality_margin  # section 19: the window may
+                                          # only choose among states
+                                          # within this score margin of
+                                          # the batch's best
     cfg.cursor_state = _Cursor() if cursor else None
     return cfg
 
@@ -1157,13 +1161,16 @@ def _cached_forward(model, ids, cache):
     computes them (log_softmax over the float logits).
 
     Prefers the transformers Cache API when available: a fresh
-    DynamicCache is passed as cache= at priming and the same (updated)
-    object is passed back on each step, with the updated cache taken
-    from the output (outputs.cache, else outputs.past_key_values, else
-    the object passed in -- a Cache is updated in place, so that is the
-    same cache either way). Passing past_key_values= is deprecated on
-    new transformers, so that kwarg is used only on the legacy path,
-    where DynamicCache cannot be imported."""
+    DynamicCache is created at priming and the same (updated) object
+    is threaded through each step, with the updated cache taken from
+    the output (outputs.past_key_values, else outputs.cache, else the
+    object passed in -- a Cache is updated in place, so that is the
+    same cache either way). The cache is threaded as past_key_values=
+    on BOTH paths: it is the stable documented kwarg, whereas the
+    cache= alias's acceptance varies by transformers version -- and a
+    silently ignored kwarg would run the forward against the wrong
+    context, which is exactly the failure the section 19 length
+    invariant exists to catch."""
     import contextlib
     try:
         import torch
@@ -1176,10 +1183,10 @@ def _cached_forward(model, ids, cache):
             if cache is None:
                 cache = cls()
             out = model(_model_input(ids, model), use_cache=True,
-                        cache=cache)
-            new = getattr(out, "cache", None)
+                        past_key_values=cache)
+            new = getattr(out, "past_key_values", None)
             if new is None:
-                new = getattr(out, "past_key_values", None)
+                new = getattr(out, "cache", None)
             return (cache if new is None else new), \
                 _log_softmax_row(out.logits[0, -1])
         kw = {"use_cache": True}
@@ -1199,26 +1206,117 @@ def _common_prefix_len(a, b):
     return n
 
 
-def _crop_cache(cache, n):
-    """Rewind `cache` to its first `n` positions; returns the (possibly
-    new) cache object.
+def _layer_state_nonempty(value):
+    """Whether a cache layer's non-KV state slot holds anything: a
+    dict of tensors counts by its size, a tensor by its element
+    count, anything else present-and-not-None counts as held."""
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return len(value) > 0
+    numel = getattr(value, "numel", None)
+    if callable(numel):
+        return numel() > 0
+    try:
+        return len(value) > 0
+    except TypeError:
+        return True
 
-    Two shapes are understood: a transformers Cache with a crop()
-    method (DynamicCache and friends -- crop rewrites it in place, and
-    may return the cache or None), and a legacy past_key_values tuple
-    of per-layer (key, value) tensors, sliced on the sequence
-    dimension (dim 2). Anything else raises. Some caches cannot be
-    rewound at all -- a hybrid SSM cache's recurrent state is a
-    function of every token seen, and no crop un-runs it -- and the
-    caller treats a raise as exactly that verdict, not as an error to
+
+def _crop_cache(cache, n):
+    """Rewind `cache` to its first `n` positions, by slicing its KV
+    tensors directly; returns the cache (the same object, except for
+    the legacy tuple, whose sliced replacement the caller assigns).
+
+    Cache.crop() is NEVER called: its argument changed meaning
+    across transformers versions -- it once took the absolute length
+    to keep and now takes a COUNT of tokens to remove, the old
+    reading surviving only as a deprecated shim -- so no call to it
+    can be trusted to rewind by `n`. The shapes understood, all
+    sliced on the sequence dimension:
+
+    - a legacy past_key_values tuple of per-layer (key, value)
+      tensors: sliced on dim 2 into a new tuple;
+    - a current Cache: a `.layers` sequence whose layers carry
+      `keys` / `values` tensors -- sliced IN PLACE on dim -2.
+      Layers not yet initialised (keys/values None) are skipped. A
+      layer carrying non-KV state instead (conv_states /
+      recurrent_states, present and non-empty) makes the whole cache
+      non-rewindable and raises TypeError: that state is a function
+      of every token seen, and no slicing un-runs it;
+    - an old DynamicCache: `.key_cache` / `.value_cache` lists of
+      tensors, sliced in place on dim 2.
+
+    Anything else raises TypeError. The caller treats a raise as the
+    verdict "this run's cache cannot rewind", not as an error to
     retry."""
-    crop = getattr(cache, "crop", None)
-    if callable(crop):
-        out = crop(n)
-        return cache if out is None else out
     if isinstance(cache, tuple):
         return tuple((k[:, :, :n], v[:, :, :n]) for k, v in cache)
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        # Pre-scan before mutating anything: one layer with live
+        # recurrent state vetoes the rewind for the whole cache.
+        for layer in layers:
+            for attr in ("conv_states", "recurrent_states"):
+                if _layer_state_nonempty(getattr(layer, attr, None)):
+                    raise TypeError(
+                        "cache layer carries non-KV state "
+                        f"({attr}); it cannot be rewound by slicing")
+        for layer in layers:
+            keys = getattr(layer, "keys", None)
+            if keys is not None:
+                layer.keys = keys[..., :n, :]
+            values = getattr(layer, "values", None)
+            if values is not None:
+                layer.values = values[..., :n, :]
+        return cache
+    key_cache = getattr(cache, "key_cache", None)
+    value_cache = getattr(cache, "value_cache", None)
+    if key_cache is not None and value_cache is not None:
+        for i in range(len(key_cache)):
+            if key_cache[i] is not None:
+                key_cache[i] = key_cache[i][:, :, :n]
+            if value_cache[i] is not None:
+                value_cache[i] = value_cache[i][:, :, :n]
+        return cache
     raise TypeError(f"cannot crop a cache of type {type(cache).__name__}")
+
+
+def _cache_seq_len(cache):
+    """The sequence length `cache` actually represents, measured by
+    introspecting the same shapes _crop_cache understands: a legacy
+    tuple's first pair's key (dim 2), a layered Cache's first
+    initialised layer's keys (dim -2), an old DynamicCache's first
+    key_cache tensor (dim 2). None when the shape is unrecognised --
+    then no length check is possible and none is enforced."""
+    if isinstance(cache, tuple):
+        for k, _v in cache:
+            if k is not None:
+                try:
+                    return k.shape[2]
+                except Exception:
+                    return None
+        return None
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        for layer in layers:
+            keys = getattr(layer, "keys", None)
+            if keys is not None:
+                try:
+                    return keys.shape[-2]
+                except Exception:
+                    return None
+        return None
+    key_cache = getattr(cache, "key_cache", None)
+    if key_cache is not None:
+        for t in key_cache:
+            if t is not None:
+                try:
+                    return t.shape[2]
+                except Exception:
+                    return None
+        return None
+    return None
 
 
 class _Cursor:
@@ -1251,11 +1349,24 @@ class _Cursor:
     the uncached source and the search never depends on the cursor
     working. Later sims may retry the cursor from empty.
 
+    The cursor also VERIFIES its bookkeeping: after every move and
+    advance, the cache's measured sequence length (_cache_seq_len --
+    introspected from the cache's own tensors, never from a cache
+    method) must equal the length of the ids the cursor claims to
+    represent. A mismatch is a DESYNC: the forward did not run
+    against the cache the cursor threaded (a silently ignored kwarg
+    is the suspected cause), so the cache in hand describes some
+    other context while the lp beside it pretends otherwise. A
+    desynced move retries ONCE as a full re-prime; if that cache is
+    still the wrong length the cursor invalidates and raises, as a
+    forward failure does. A desynced advance invalidates and raises
+    directly. Shapes _cache_seq_len cannot measure are not checked.
+
     The counters make the saving measurable: moves, exact hits,
     tokens forwarded by moves, tokens cropped by rewinds, full
-    re-primes, and the naive baseline -- the sum of len(ids) over all
-    move targets, i.e. what priming every sim from scratch (the
-    pre-section-19 behaviour) would have forwarded."""
+    re-primes, desyncs, and the naive baseline -- the sum of len(ids)
+    over all move targets, i.e. what priming every sim from scratch
+    (the pre-section-19 behaviour) would have forwarded."""
 
     def __init__(self):
         self._model = None                # bound lazily, like _sim_source
@@ -1269,6 +1380,7 @@ class _Cursor:
         self.tokens_forwarded = 0
         self.tokens_cropped = 0
         self.reprimes = 0
+        self.desyncs = 0
         self.naive_tokens = 0
 
     def _bind(self):
@@ -1283,6 +1395,14 @@ class _Cursor:
         self._cache = None
         self.ids = []
         self._lp = None
+
+    def _desynced(self, want):
+        """Whether the cache in hand measurably disagrees with the
+        ids the cursor claims for it: its introspected sequence
+        length is known and is not `want`. Unmeasurable shapes are
+        taken on trust (False)."""
+        measured = _cache_seq_len(self._cache)
+        return measured is not None and measured != want
 
     def move_to(self, ids):
         """Reposition the cursor at `ids`; return the log-prob row for
@@ -1335,6 +1455,23 @@ class _Cursor:
                             model, ids, None)
                         self.tokens_forwarded += len(ids)
                         self.reprimes += 1
+            if self._desynced(len(ids)):
+                # The forwards above returned a cache whose measured
+                # length is not the target's: they did not run
+                # against the cache the cursor threaded, so this
+                # cache describes another context. Count the desync
+                # and retry ONCE as a full re-prime from nothing; if
+                # that cache is still measurably the wrong length,
+                # this model cannot be trusted with a cursor at all
+                # -- fall through to the invalidation below.
+                self.desyncs += 1
+                self._cache, self._lp = _cached_forward(model, ids, None)
+                self.tokens_forwarded += len(ids)
+                self.reprimes += 1
+                if self._desynced(len(ids)):
+                    raise RuntimeError(
+                        "cache length still wrong after a full "
+                        "re-prime; the cursor cannot trust this model")
         except Exception:
             self._invalidate()
             raise
@@ -1356,6 +1493,16 @@ class _Cursor:
             self._invalidate()
             raise
         self.ids = self.ids + [token_id]
+        if self._desynced(len(self.ids)):
+            # The advance did not land on the threaded cache (see
+            # move_to): the cursor's bookkeeping no longer describes
+            # the cache in hand. There is no cheaper honest recovery
+            # mid-sim -- invalidate and let the failure propagate.
+            self.desyncs += 1
+            self._invalidate()
+            raise RuntimeError(
+                "cache length wrong after an advance; the cursor "
+                "cannot trust this model")
         return self._lp
 
 
@@ -2292,7 +2439,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                     mode="terminal", letters="jqz",
                     progress_every=25, progress=True,
                     settle_advance=4, ratchet_window=8,
-                    guide_after=3, guide_words=3, cursor=True):
+                    guide_after=3, guide_words=3, cursor=True,
+                    locality_margin=1.0):
     """Frontier search (spec sections 3-5). Pop the best state, free-run a
     sim from it, deposit whatever the sim leaves behind; the only committed
     output is a sim that completes the chain and verifies. On exhaustion,
@@ -2371,8 +2519,10 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     the state tree (see _Cursor): priming a sim MOVES the shared cache
     to the state's ids instead of building a private one from token
     zero, and at pop time a bounded LOCALITY WINDOW bends best-first
-    among near-equals -- of the window's best states, the one closest
-    to the cursor's current position is simmed, the rest go back.
+    among near-equals -- of the window's best states, only those
+    within `locality_margin` of the best score are eligible, and the
+    one closest to the cursor's current position is simmed, the rest
+    go back.
     Scoring, deposits, merging, rent and the one-shot steps are
     untouched; --no-cursor restores the per-sim private caches and
     strict best-first exactly.
@@ -2403,7 +2553,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                         settle_advance=settle_advance,
                         ratchet_window=ratchet_window,
                         guide_after=guide_after, guide_words=guide_words,
-                        mode=mode, letters=letters, cursor=cursor)
+                        mode=mode, letters=letters, cursor=cursor,
+                        locality_margin=locality_margin)
     cfg.tok = tok
     cfg.banned = set(tok.all_special_ids or [])
     cfg.extractor = extractor if extractor is not None else (
@@ -2466,11 +2617,16 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         # enabled and positioned, pop up to cfg.locality_window best
         # states and sim the one whose ids share the longest common
         # prefix with the cursor's current position -- the state the
-        # shared cache can reach with the least model work. Ties keep
-        # the best-scored (it popped first). The unchosen go straight
-        # back. Until the cursor has a position (the first sim, or a
-        # run with no cacheable model) and whenever it is disabled,
-        # this is exactly the strict best-first pop it replaces.
+        # shared cache can reach with the least model work. The
+        # choice is restricted to states within cfg.locality_margin
+        # of the batch's best score: pure nearest-first can starve a
+        # branch whenever the frontier is smaller than the window,
+        # so locality may only break near-ties, never overrule a
+        # clear score lead. Ties keep the best-scored (it popped
+        # first). The unchosen go straight back. Until the cursor
+        # has a position (the first sim, or a run with no cacheable
+        # model) and whenever it is disabled, this is exactly the
+        # strict best-first pop it replaces.
         cur = cfg.cursor_state
         if cur is None or not cur.ids or cfg.locality_window <= 1:
             return frontier.pop_best()
@@ -2482,8 +2638,12 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             batch.append(st)
         if not batch:
             return None
+        best_score = _state_score(batch[0], cfg)
         best_i, best_common = 0, -1
         for i, st in enumerate(batch):
+            if _state_score(st, cfg) < best_score - cfg.locality_margin:
+                continue                  # beyond the margin: the
+                                          # window may not reach it
             c = _common_prefix_len(st.ids, cur.ids)
             if c > best_common:
                 best_i, best_common = i, c
@@ -2503,7 +2663,8 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                   f"{cur.exact_hits} exact hits, "
                   f"{cur.tokens_forwarded} tokens forwarded, "
                   f"{cur.tokens_cropped} tokens cropped, "
-                  f"{cur.reprimes} full re-primes "
+                  f"{cur.reprimes} full re-primes, "
+                  f"{cur.desyncs} desyncs "
                   f"(naive priming would have forwarded "
                   f"{cur.naive_tokens} tokens)", flush=True)
 
@@ -2704,7 +2865,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
          alpha=1.0, beta=1.0, rent=0.5, lookahead=3, stall_tokens=32,
          mode="terminal", letters="jqz", progress_every=25, progress=True,
          settle_advance=4, ratchet_window=8, guide_after=3, guide_words=3,
-         cursor=True):
+         cursor=True, locality_margin=1.0):
     """Encode `secret` to morse and generate cover text whose words spell it.
 
     One morse symbol per whitespace word (its last letter). The default
@@ -2754,7 +2915,7 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             progress_every=progress_every, progress=progress,
             settle_advance=settle_advance, ratchet_window=ratchet_window,
             guide_after=guide_after, guide_words=guide_words,
-            cursor=cursor)
+            cursor=cursor, locality_margin=locality_margin)
     return norm, morse, text, cover, logp, ok
 
 
