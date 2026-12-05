@@ -3033,6 +3033,15 @@ def hide(secret, prompt="The weather today is", floor=-18.0, top_k=200,
             settle_advance=settle_advance, ratchet_window=ratchet_window,
             guide_after=guide_after, guide_words=guide_words,
             cursor=cursor, locality_margin=locality_margin)
+    # The returned text is the SENTENCE: the prompt stem + the cover.
+    # The searches return the full decode, seed included; with a
+    # preamble that seed is conditioning bulk, not part of the
+    # sentence anyone means to read or publish, so it is dropped
+    # here -- by string construction (prompt + cover), not by
+    # stripping the decode, since a BPE merge may cross the
+    # preamble/prompt join and leave no token boundary to strip at.
+    # Without a preamble this is exactly what the searches returned.
+    text = prompt + cover
     return norm, morse, text, cover, logp, ok
 
 
@@ -3162,7 +3171,7 @@ def report(text, cover, logp, morse, norm, ok, mode="terminal",
             print("Try a lower --floor, a higher --top-k, or a higher --cap.")
         return 1
 
-    print(f"\ncover text  : {cover!r}")
+    print(f"\ncover text  : {text!r}")
     words = message_words(cover)
     print(f"logprob     : {logp:.2f}   ({len(words)} words)")
 
