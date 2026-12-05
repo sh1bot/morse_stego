@@ -2532,9 +2532,13 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     which may have been consumed long before the end, and the lines
     after it report the frontier as it stands at the exit -- its own
     best offset, whether the best-ever state's ids are still held,
-    and its top states in score order -- so a stall (the best state
-    live, its sims unable to close) can be told apart from a
-    succession (the best state gone, only resistant heirs left).
+    and its top states in score order, each with its attempts, the
+    count of sims actually launched from its ids this run, and the
+    size of its failure memory -- so a stall (the best state live,
+    its sims unable to close) can be told apart from a succession
+    (the best state gone, only resistant heirs left), and a held
+    best state that was never simmed (starvation) from one whose
+    sims ran into a wall of their own exclusions (strangling).
 
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "second", "letters"):
@@ -2583,6 +2587,13 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     best = None
     best_offset = -1
     sims_run = 0
+    # Sims launched per state, keyed by the state's token ids (spec
+    # section 20): an honest count, incremented at the launch itself.
+    # A stored state's `attempts` cannot serve as this count -- on a
+    # merge the survivor keeps the better-scored deposit's fields, so
+    # a heavily-simmed state can sit at attempts 0 -- while this dict
+    # only ever grows, one per _run_sim handed that state's ids.
+    sims_from = {}
 
     def cover_of(state):
         """The state's cover string so far: its ids after the prompt,
@@ -2688,9 +2699,21 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
         # offset, whether the best-ever state's ids are still held
         # (matched by token ids -- the stored state under that key
         # may be a merged descendant of several deposits), and the
-        # top states in score order with their attempt counts.
+        # top states in score order with their counts.
         # Read-only: it sorts a copy of the stored states and pops
-        # nothing.
+        # nothing. Each top state is reported with two counts
+        # `attempts` alone cannot give: SIMS, how many sims were
+        # actually launched from the state's ids this run (counted
+        # at the launch, keyed by ids -- a merged state's stored
+        # attempts comes from whichever deposit scored better, so a
+        # heavily-simmed state can show attempts 0), and EXCLUDED,
+        # the size of its failure memory (which, unlike attempts,
+        # unions on merge). Together they separate the two stall
+        # signatures the counts were added for: sims ~0 beside a
+        # best-ever state still held means the pops never reached
+        # it (starvation); sims high with excluded grown large
+        # means its sims ran and were progressively strangled by
+        # their own failure memory.
         live = sorted(frontier.states.values(),
                       key=lambda s: _state_score(s, cfg), reverse=True)
         held = best is not None and best.key() in frontier.states
@@ -2703,8 +2726,9 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
             text = cover_of(st)
             tail = text if len(text) <= 40 else "..." + text[-40:]
             print(f"[frontier]   offset {st.offset}, attempts "
-                  f"{st.attempts}, score {_state_score(st, cfg):.2f}: "
-                  f"\"{tail}\"", flush=True)
+                  f"{st.attempts}, sims {sims_from.get(st.key(), 0)}, "
+                  f"excluded {len(st.excluded)}, score "
+                  f"{_state_score(st, cfg):.2f}: \"{tail}\"", flush=True)
 
     def deposit_twin(state):
         # The clean-boundary twin (spec section 13): a settled or open
@@ -2810,6 +2834,13 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                 ratchet()
                 heartbeat()
                 continue
+        # A sim launch (spec section 20): counted by the state's key
+        # at the moment it is handed to _run_sim, so the live report
+        # can say how often each surviving state was actually simmed.
+        # The finisher and guided steps above are not sims and are
+        # not counted -- a pop they consume without reaching this
+        # line launches nothing.
+        sims_from[state.key()] = sims_from.get(state.key(), 0) + 1
         result = _run_sim(state, morse, cfg)
         if result.kind == "complete":
             cursor_report()
