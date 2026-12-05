@@ -4,8 +4,9 @@ reach. morse_stego uses this only as a fallback; keeping it here keeps the core
 file tight.
 
 The model is deliberately small and the corpus is a "word-ending pangram": short
-words grouped so that every terminal-letter *class* -- {d,n,o,t,y} (dot),
-{e,g,s} (gap), and the remaining letters (dash) -- follows every other, plus
+words grouped so that every terminal-letter *class* -- the keyboard's top
+row (dot), home row (gap), and bottom row (dash), under the QWERTY-row
+alphabets in morse_codec.wordtomorse -- follows every other, plus
 a '.' sentence-ender. That is
 all the constrained search needs, since a morse symbol is read off a word's last
 letter. A few hundred training steps concentrate the next-token distribution
@@ -18,21 +19,25 @@ once and later runs just load.
 import os
 
 # Short words grouped by the class of their terminal letter, under the
-# frequency-matched re-spread in morse_codec.wordtomorse. Balanced coverage of
+# QWERTY-row alphabets in morse_codec.wordtomorse (spec section 23):
+# top row = dot, home row = gap, bottom row = dash. Balanced coverage of
 # all three morse symbols is what makes arbitrary messages encodable.
 _DOT = ["so", "go", "no", "to", "do", "two", "it", "at", "cat", "not", "let",
-        "in", "on", "an", "sun", "run", "man", "can", "red", "bed", "by",
-        "my", "day", "way", "say", "may", "sky", "dry", "try", "fly", "cry",
-        "why", "any", "many", "very", "stay", "play", "gray"]
-_GAP = ["be", "we", "he", "me", "she", "see", "the", "blue", "true", "free",
-        "tree", "toe", "dog", "big", "is", "as", "us"]
-_DASH = ["sea", "tea", "a", "of", "or", "far", "for", "war", "top", "car",
-         "star", "up", "cup", "if", "off"]
+        "by", "my", "day", "way", "say", "may", "sky", "dry", "try", "fly",
+        "cry", "why", "any", "many", "very", "stay", "play", "gray",
+        "be", "we", "he", "me", "she", "see", "the", "blue", "true", "free",
+        "tree", "toe",
+        "or", "far", "for", "war", "car", "star", "top", "up", "cup"]
+_GAP = ["red", "bed", "dog", "big", "is", "as", "us",
+        "sea", "tea", "a", "of", "if", "off"]
+_DASH = ["in", "on", "an", "sun", "run", "man", "can",
+         "am", "him", "them", "web", "job", "cub", "jam", "music",
+         "six", "box", "fox", "buzz", "jazz"]
 
 # Cache dir + a version tag so changing the corpus or hyperparameters retrains.
 CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
-    "morse_stego", "offline-gpt2-v3")
+    "morse_stego", "offline-gpt2-v4")
 
 _STEPS = 900
 _SEED = 0

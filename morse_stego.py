@@ -8,10 +8,11 @@ Pipeline (all four stages on one command):
 
 The cover text is generated so that each whitespace *word's* terminal letter
 -- its last alphabetic character, punctuation disregarded -- spells one morse
-symbol of your string (terminal letter in {d,n,o,t,y} = dot, in {e,g,s} =
-gap, any other letter = dash -- a frequency-matched re-spread, see
-morse_codec.wordtomorse; a word with no letters at all is filler and
-spells nothing), with a trailing
+symbol of your string (terminal letter in the keyboard's top row
+{q,w,e,r,t,y,u,i,o,p} = dot, in the home row {a,s,d,f,g,h,j,k,l} =
+gap, in the bottom row {z,x,c,v,b,n,m} = dash -- the QWERTY-row
+alphabets, see morse_codec.wordtomorse; a word with no letters at
+all is filler and spells nothing), with a trailing
 sentence-ender. We then reverse the
 words back to morse and decode, and assert the result equals your (normalized)
 input. Because a symbol rides on a whole word -- which may be a couple of LM
@@ -532,14 +533,18 @@ class _LettersExtractor:
         return letters_chain(text, self.letters)
 
 
-# The second-letter mode's letter classes (spec section 18), chosen
-# from the measured distribution of second letters in ordinary text
-# (Brown corpus, token-weighted) so the class shares roughly match
-# symbol demand: dot ~38.5% / gap ~36.2% / dash ~25.2% -- within half
-# a point of the terminal codec's shares, so _CLASS_SHARE prices both
-# word modes.
-_SECOND_DOT = frozenset("cdgknoruvyz")
-_SECOND_GAP = frozenset("abfhlmqsx")
+# The second-letter mode's letter classes (spec section 18, replaced
+# by the QWERTY-row alphabets of spec section 23): the top row is dot
+# here too -- second mode takes priority, per the user's ruling, and
+# the two modes are made consistent in the way that is best for
+# second letters, so only the home and bottom rows trade gap and
+# dash between modes. Measured distribution of second letters in
+# ordinary text (Brown corpus, token-weighted): dot (top row)
+# ~40.1% / gap (bottom row) ~34.1% / dash (home row) ~25.8%. The two
+# modes' supplies are not within a point of each other, so
+# _CLASS_SHARE is a stated compromise between them (see there).
+_SECOND_DOT = frozenset("qwertyuiop")
+_SECOND_GAP = frozenset("zxcvbnm")
 
 
 def _second_letter_class(ch):
@@ -1657,11 +1662,15 @@ def _escape_estimate_letters(ids, morse, offset, cfg):
     return total, (first_mass if first_mass is not None else 0.0)
 
 
-# Natural class shares of English word endings under the section 5f
-# re-spread (Brown corpus, token-weighted): the frozen price the cheap
-# escape estimator puts on every lookahead symbol past the first, whose
-# context it does not guess (spec section 13).
-_CLASS_SHARE = {".": 0.39, " ": 0.36, "-": 0.25}
+# Natural class shares under the QWERTY-row alphabets (spec section
+# 23; Brown corpus, token-weighted): terminal mode supplies dot
+# .353 / gap .356 / dash .291 over word endings, second mode dot
+# .401 / gap .341 / dash .258 over second letters. This table is the
+# COMPROMISE between those two supplies -- the frozen price the cheap
+# escape estimator puts on every lookahead symbol past the first,
+# whose context (and mode-specific supply) it does not guess (spec
+# section 13).
+_CLASS_SHARE = {".": 0.38, " ": 0.35, "-": 0.27}
 
 
 def _pending_keeps_reachable(surface, pending, needed, extractor):

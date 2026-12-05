@@ -2,8 +2,9 @@
 
 Hide a short string inside plausible language-model text, then prove it back
 out. The cover text is generated so that each whitespace *word's* last letter
-spells one Morse symbol of your message — vowel-final = dot, consonant-final =
-dash, `y`/`g`/punctuation-final = gap — followed by a sentence-ender. Reversing
+spells one Morse symbol of your message — the letter's QWERTY keyboard row
+decides: top-row-final = dot, home-row-final = gap, bottom-row-final = dash —
+followed by a sentence-ender. Reversing
 the words recovers the Morse, which decodes back to your string. Because a symbol
 rides on a whole word — which may be a couple of LM tokens — the reversal reads
 the plain string and never has to reproduce the model's tokenization.
@@ -103,7 +104,8 @@ directory to keep that cache across throwaway environments.
 
 Offline (no network and nothing cached), it falls back to a small GPT-2 trained
 on the fly (see `offline_model.py`) on a "word-ending pangram" corpus — short
-words grouped so every final-letter class (vowel, consonant, `y`) is covered.
+words grouped so every final-letter class (keyboard top, home and bottom
+rows) is covered.
 The text is gibberish but the constraint and the round trip are exactly the same.
 Training takes a few seconds and is cached under `~/.cache/morse_stego`, so only
 the first offline run pays for it. The offline model is weak, so long strings may
