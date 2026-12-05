@@ -2527,6 +2527,15 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     untouched; --no-cursor restores the per-sim private caches and
     strict best-first exactly.
 
+    Section 20 adds a live-frontier diagnostic at the infeasible
+    exit: the INFEASIBLE line reports the best state EVER deposited,
+    which may have been consumed long before the end, and the lines
+    after it report the frontier as it stands at the exit -- its own
+    best offset, whether the best-ever state's ids are still held,
+    and its top states in score order -- so a stall (the best state
+    live, its sims unable to close) can be told apart from a
+    succession (the best state gone, only resistant heirs left).
+
     Returns (text, cover, total_logp, ok), like word_search."""
     if mode not in ("terminal", "second", "letters"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -2667,6 +2676,35 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
                   f"{cur.desyncs} desyncs "
                   f"(naive priming would have forwarded "
                   f"{cur.naive_tokens} tokens)", flush=True)
+
+    def live_report():
+        # The live-frontier diagnostic (spec section 20): the
+        # INFEASIBLE line reports the best state EVER deposited, which
+        # may have been consumed long before the end, so the line
+        # alone cannot distinguish a search that died with its best
+        # state still live (its sims could not close) from one whose
+        # best state is long gone (only resistant heirs left). This
+        # reports the frontier as it stands at the exit: its own best
+        # offset, whether the best-ever state's ids are still held
+        # (matched by token ids -- the stored state under that key
+        # may be a merged descendant of several deposits), and the
+        # top states in score order with their attempt counts.
+        # Read-only: it sorts a copy of the stored states and pops
+        # nothing.
+        live = sorted(frontier.states.values(),
+                      key=lambda s: _state_score(s, cfg), reverse=True)
+        held = best is not None and best.key() in frontier.states
+        live_best = max((s.offset for s in live), default=None)
+        print(f"[frontier] live frontier: best offset "
+              f"{live_best if live_best is not None else 'none'} of "
+              f"{len(morse)}, best-ever state "
+              f"{'still held' if held else 'gone'}", flush=True)
+        for st in live[:5]:
+            text = cover_of(st)
+            tail = text if len(text) <= 40 else "..." + text[-40:]
+            print(f"[frontier]   offset {st.offset}, attempts "
+                  f"{st.attempts}, score {_state_score(st, cfg):.2f}: "
+                  f"\"{tail}\"", flush=True)
 
     def deposit_twin(state):
         # The clean-boundary twin (spec section 13): a settled or open
@@ -2827,6 +2865,7 @@ def frontier_search(prompt, morse, cap=2, top_k=200, floor=-18.0, seed=None,
     print(f"[frontier] INFEASIBLE after {sims_run} sims: max offset {max_off} "
           f"of {len(morse)} (symbol {sym!r}), escape mass there {mass}, "
           f"frontier holds {len(frontier)} states")
+    live_report()
     cursor_report()
     return tok.decode(list(start)), "", 0.0, False
 
