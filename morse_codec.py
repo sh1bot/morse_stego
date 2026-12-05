@@ -58,16 +58,20 @@ def _terminal_letter_class(word):
     This is the construction input for the terminal automaton's end
     classes, and the fallback rule when no wordlist is available.
 
-    The letter -> class sets are a frequency-matched re-spread (adopted
-    2026-12-03, replacing the original vowel/consonant classes): the class
-    shares of natural word endings (Brown corpus, token-weighted) roughly
-    match the symbol demand of typical English plaintext (~dot 39% /
-    dash 25% / gap 36%), so no class is starved or flooded.
+    The letter -> class sets are the QWERTY keyboard rows (adopted
+    2026-12-05, spec section 23, replacing the 2026-12-03 frequency-
+    matched re-spread): the user wanted a partition they could
+    memorise, and the rows happen to keep most of the balance -- the
+    class shares of natural word endings (Brown corpus, token-
+    weighted) stay within a few points of the symbol demand of
+    typical English plaintext (~dot 37% / gap 38% / dash 25%).
 
-    Dot   = terminal letter in {d, n, o, t, y}      (~39% of word endings)
-    Space = terminal letter in {e, g, s}            (~36%)
-    Dash  = terminal letter in the remaining 18 letters,
-            {a, b, c, f, h, i, j, k, l, m, p, q, r, u, v, w, x, z}  (~25%)
+    Dot   = terminal letter in the TOP row,
+            {q, w, e, r, t, y, u, i, o, p}          (~35% of word endings)
+    Space = terminal letter in the HOME row,
+            {a, s, d, f, g, h, j, k, l}             (~36%)
+    Dash  = terminal letter in the BOTTOM row,
+            {z, x, c, v, b, n, m}                   (~29%)
     None  = the word contains no letters at all (filler)."""
     last = None
     for c in reversed(word):
@@ -76,9 +80,9 @@ def _terminal_letter_class(word):
             break
     if last is None:
         return None
-    if last in "dnoty":
+    if last in "qwertyuiop":
         return "."
-    if last in "egs":
+    if last in "asdfghjkl":
         return " "
     return "-"
 
@@ -283,7 +287,7 @@ def wordtomorse(word):
     fusion a gap carrier; that trick is retired, punctuation is
     decoration and never carries a symbol itself, and a comma may be
     attached to any carrier without changing its symbol -- "outside,"
-    is a gap word, terminal letter 'e').
+    is a dot word, terminal letter 'e').
 
     None  = the word carries nothing: no letters at all (FILLER --
             legitimate cover text, skipped by cover_to_morse and never
